@@ -31,4 +31,6 @@ data:
   clip_frames: 25
   size: [576, 320]
 
-sample: {clips: 4, swap_clips: 2}
+# guidance 1 = no guidance: with the pasted image the conditioned prediction is far from the one without any
+# condition, and pushing further along that difference washes the picture out (measured on the copy set-up)
+sample: {clips: 4, swap_clips: 2, guidance: 1.0}
