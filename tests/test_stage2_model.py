@@ -409,7 +409,9 @@ class TestStage2Model(unittest.TestCase):
                     self.assertEqual(len(files), 2, files)
                     self.assertTrue(all(cam in f for f in files), files)
                     self.assertTrue(any(f.endswith(".jpg") for f in files), files)
-            keys = {"loss", "loss_chase", "loss_real", "psnr_chase", "psnr_real", "empty_dist", "empty_share"}
+            keys = {"loss", "loss_chase", "loss_real", "psnr_chase", "psnr_real", "empty_dist", "empty_share",
+                    "psnr_all_chase", "psnr_vae_chase", "chk/right", "chk/no_feat", "chk_hi/right", "chk_hi/no_feat",
+                    "chk_clips"}
             self.assertEqual(set(numbers["blank"]), keys)
             self.assertAlmostEqual(numbers["blank"]["empty_share"], 0.5)
             # the evaluation losses use the same weights in both versions, so that the two can be compared;
@@ -426,9 +428,217 @@ class TestStage2Model(unittest.TestCase):
         with self.assertRaises(ValueError):
             Stage2DiffusionTask({"data": {"root": "unused"}, "model": {"dit": "tiny"}, "loss": {"empty": "other"}})
 
+    def test_old_checkpoints_still_fit(self):
+        # a model without the pasted input has exactly the entries it had before the pasted input existed
+        plain, pasted = tiny_model(), tiny_model(paste=True)
+        self.assertFalse(any("paste" in k for k in plain.state_dict()))
+        extra = set(pasted.state_dict()) - set(plain.state_dict())
+        self.assertEqual(extra, {"cond.paste.weight", "cond.paste.bias"})
+        tiny_model().load_state_dict(plain.state_dict())            # strict
+
     def test_moment_of_frame(self):
         model = tiny_model(cond_every=2)
         self.assertEqual(model.moment_of_frame(11, 6, "cpu").tolist(), [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5])
+
+
+def paste_batch(B=2, T=9, hw=(32, 64), same=False):
+    b = batch_of(B=B, T=T, hw=hw)
+    g = torch.Generator().manual_seed(5)
+    h, w = hw[0] // 8, hw[1] // 8
+    b["paste"] = b["target"].clone() if same else torch.randint(0, 255, (B, T, 3, *hw), generator=g, dtype=torch.uint8)
+    b["paste_content"] = torch.rand(B, T, h, w, generator=g)
+    b["paste_conf"] = torch.rand(B, T, h, w, generator=g)
+    b["paste_is_target"] = torch.full((B,), same)
+    return b
+
+
+class TestPastedInput(unittest.TestCase):
+    def test_the_new_weights_train_and_do_not_start_at_zero(self):
+        model = tiny_model(paste=True)
+        conv, patch = model.cond.paste, model.dit.patch_embedding
+        self.assertEqual(tuple(conv.weight.shape), (48, 16 + 3, 1, 2, 2))
+        self.assertTrue(conv.weight.requires_grad and conv.bias.requires_grad)
+        self.assertFalse(patch.weight.requires_grad)                      # the pretrained layer is not touched
+        self.assertEqual(patch.weight.shape[1], 16)
+        for c in range(19):
+            self.assertGreater(float(conv.weight[:, c].detach().abs().max()), 0.0, f"channel {c} starts at zero")
+        # it starts small next to the pretrained layer, and the latent channels lean towards its weights
+        self.assertLess(float(conv.weight.detach().std()), 0.3 * float(patch.weight.std()))
+        exact = tiny_model(paste=True, paste_init_scale=0.5, paste_init_noise=0.0).cond.paste.weight.detach()
+        self.assertTrue(torch.equal(exact[:, :16], 0.5 * patch.weight))
+        self.assertEqual(float(exact[:, 16:].abs().max()), 0.0)
+        # it is in the group with the high learning rate, and every one of its input channels gets a gradient
+        self.assertTrue(any(p is conv.weight for p in model.param_groups()["new"]))
+        nn.init.normal_(model.dit.head.head.weight, std=0.2)
+        out = model(paste_batch(), torch.tensor([0.4, 0.8]), None, torch.tensor([False, True]), torch.tensor([False, False]))
+        D.weighted_flow_loss(out["pred"], out["target"], torch.ones(2, 3, 4, 8))[0].backward()
+        self.assertTrue(all(p.grad is not None for p in model.param_groups()["new"]))
+        self.assertTrue(all(float(conv.weight.grad[:, c].abs().max()) > 0 for c in range(19)))
+        self.assertIsNone(patch.weight.grad)
+        # and it is saved: the checkpoint keeps what trains
+        saved = [k for k in model.state_dict() if not k.startswith(model.frozen_prefixes())]
+        self.assertIn("cond.paste.weight", saved)
+        self.assertNotIn("dit.patch_embedding.weight", saved)
+
+    def test_what_the_model_is_given(self):
+        model = tiny_model(paste=True).eval()
+        b = paste_batch()
+        x = model.paste_input(b)
+        self.assertEqual(tuple(x.shape), (2, 19, 3, 4, 8))
+        self.assertTrue(torch.equal(x[:, :16], model.vae.encode(b["paste"])))
+        self.assertTrue(bool((x[:, 16] == 1).all()))
+        self.assertTrue(torch.allclose(x[:, 17], D.temporal_pool(b["paste_content"])))
+        self.assertTrue(torch.allclose(x[:, 18], D.temporal_pool(b["paste_conf"])))
+        dropped = model.paste_input(b, drop=torch.tensor([True, False]))
+        self.assertEqual(float(dropped[0].abs().max()), 0.0)
+        self.assertTrue(torch.equal(dropped[1], x[1]))
+        # the pasted image is the target: its latents are taken over, not computed again
+        same = paste_batch(same=True)
+        latents = model.latents_of(same)
+        self.assertTrue(torch.equal(model.paste_input(same, latents)[:, :16], latents))
+        self.assertTrue(torch.equal(model.paste_input(same, latents), model.paste_input(same)))
+        # any other pasted image is encoded on its own, also when the target latents are at hand: the
+        # target never reaches the input by this way
+        self.assertTrue(torch.equal(model.paste_input(b, model.latents_of(b)), x))
+        mixed = dict(same, paste_is_target=torch.tensor([True, False]))
+        mixed["paste"] = torch.stack([same["paste"][0], b["paste"][1]])
+        self.assertTrue(torch.equal(model.paste_input(mixed, latents)[1, :16], model.vae.encode(b["paste"][1:])[0]))
+
+    def test_the_output_follows_the_pasted_image(self):
+        model = tiny_model(paste=True).eval()
+        nn.init.normal_(model.dit.head.head.weight, std=0.2)
+        b = paste_batch(B=1)
+        sigma, noise = torch.tensor([0.5]), torch.randn(1, 16, 3, 4, 8, generator=torch.Generator().manual_seed(1))
+        with torch.no_grad():
+            given = model(b, sigma, noise)["pred"]
+            none = model(b, sigma, noise, None, torch.tensor([True]))["pred"]
+            other = dict(b, paste=255 - b["paste"])
+            changed = model(other, sigma, noise)["pred"]
+            plain = tiny_model().eval()
+            plain.dit.load_state_dict(model.dit.state_dict())
+            plain.cond.load_state_dict({k: v for k, v in model.cond.state_dict().items() if not k.startswith("paste.")})
+            without = plain(b, sigma, noise)["pred"]
+        self.assertGreater(float((given - none).abs().max()), 1e-4)
+        self.assertGreater(float((given - changed).abs().max()), 1e-4)
+        # no pasted image = zeros in every channel = only the bias of the new layer, which starts at zero:
+        # the model then computes what the same model without the pasted input does
+        self.assertTrue(torch.allclose(none, without, atol=1e-5))
+        # sampling: the null branch of the guidance has neither condition, and dropping the image changes the result
+        lat = model.sample(b, 9, (32, 64), steps=2, guidance=2.0, noise=noise)
+        lat_none = model.sample(b, 9, (32, 64), steps=2, guidance=2.0, noise=noise, drop_paste=torch.tensor([True]))
+        self.assertEqual(tuple(lat.shape), (1, 16, 3, 4, 8))
+        self.assertGreater(float((lat - lat_none).abs().max()), 1e-4)
+
+    def test_weights_full_and_future(self):
+        conf = torch.tensor([0.0, 0.25, 0.5, 1.0]).view(1, 1, 1, 4)
+        sup = torch.tensor([1.0, 1.0, 1.0, 0.0]).view(1, 1, 1, 4)
+        empty = torch.tensor([1.0, 0.0, 0.0, 0.0]).view(1, 1, 1, 4)
+        future = torch.tensor([0.0, 1.0, 0.5, 0.0]).view(1, 1, 1, 4)
+        full = D.confidence_weight(conf, sup, empty=empty, mode="full")
+        self.assertEqual(full.flatten().tolist(), [1.0, 1.0, 1.0, 0.0])          # only the ego vehicle is left out
+        fill = D.confidence_weight(conf, sup, empty=empty, empty_mode="fill", future=future)
+        self.assertEqual(fill.flatten().tolist(), [0.0, 0.0, 0.5, 0.0])
+        blank = D.confidence_weight(conf, sup, empty=empty, empty_mode="blank", future=future)
+        self.assertEqual(blank.flatten().tolist(), [1.0, 0.0, 0.5, 0.0])
+        self.assertEqual(D.confidence_weight(conf, sup, empty=empty, mode="full", future=future).flatten().tolist(),
+                         [1.0, 0.0, 0.5, 0.0])
+        with self.assertRaises(ValueError):
+            D.confidence_weight(conf, sup, mode="other")
+        pred, target = torch.zeros(2, 3, 1, 1, 4), torch.ones(2, 3, 1, 1, 4)
+        num, den = D.weighted_error_sums(pred, target, torch.cat([fill, blank]))
+        self.assertEqual(num.tolist(), [0.5, 1.5])
+        self.assertEqual(den.tolist(), [0.5, 1.5])
+
+    def test_which_samples_lose_which_condition(self):
+        from realityview.tasks.stage2_diffusion import Stage2DiffusionTask
+
+        base = {"data": {"root": "unused", "kinds": "chase", "paste_root": "x"}}
+        task = Stage2DiffusionTask({**base, "model": {"dit": "tiny", "paste": {"enabled": True}}})
+        torch.manual_seed(0)
+        drop, drop_paste = task.draw_drops(200000)
+        self.assertAlmostEqual(float(drop.float().mean()), 0.10, places=2)
+        self.assertAlmostEqual(float(drop_paste.float().mean()), 0.10, places=2)
+        self.assertAlmostEqual(float((drop & drop_paste).float().mean()), 0.05, places=2)
+        plain = Stage2DiffusionTask({"data": {"root": "unused"}, "model": {"dit": "tiny"}})
+        self.assertIsNone(plain.draw_drops(4)[1])
+        for bad in ({"kinds": "both", "paste_root": "x"}, {"kinds": "chase"}):
+            with self.assertRaises(ValueError):
+                Stage2DiffusionTask({"data": {"root": "unused", **bad}, "model": {"dit": "tiny", "paste": {"enabled": True}}})
+
+    def test_another_place_is_chosen_by_distance_driven(self):
+        # one log: the vehicle drives 1 m per clip start for 10 starts, stands for 10, then drives on
+        x = np.concatenate([np.arange(10.0), np.full(10, 9.0), 9.0 + np.arange(1.0, 31.0)])
+        xy = np.stack([x, np.zeros_like(x)], axis=1)
+        travel = np.concatenate([np.full(9, 2.0), np.zeros(10), np.full(31, 2.0)])
+        log = np.zeros(len(x), np.int64)
+        k = SD.pick_partner(xy, travel, log, 0, min_shift_m=15.0, min_travel_m=1.0)
+        self.assertEqual(float(x[k]), 15.0)                 # the nearest start that is 15 m on, not "n seconds later"
+        self.assertGreater(k, 20)                           # ... which lies behind the stop
+        for j in range(len(x)):                             # a clip at a standstill is never anybody's partner
+            p = SD.pick_partner(xy, travel, log, j, 15.0, 1.0)
+            self.assertTrue(p is None or travel[p] >= 1.0)
+            self.assertTrue(p is None or abs(x[p] - x[j]) >= 15.0)
+        # a log that is too short: the first moving clip of the next log
+        log2 = np.concatenate([np.zeros(5, np.int64), np.ones(len(x) - 5, np.int64)])
+        self.assertEqual(SD.pick_partner(xy, travel, log2, 2, 15.0, 1.0), 5)
+        self.assertIsNone(SD.pick_partner(xy[:5], travel[:5], log[:5], 2, 15.0, 1.0))
+
+    def test_the_check_of_every_evaluation(self):
+        import os
+        import tempfile
+
+        from realityview.tasks.stage2_diffusion import Stage2DiffusionTask
+
+        def clip(seed, has_other=True):
+            b = paste_batch(B=1)
+            T, (h, w) = 9, (4, 8)
+            g = torch.Generator().manual_seed(seed)
+            b.update(conf=torch.ones(1, T, h, w), empty=torch.zeros(1, T, h, w), supervise=torch.ones(1, h, w),
+                     future=torch.zeros(1, T, h, w), objects=(torch.rand(1, T, h, w, generator=g) > 0.7).float(),
+                     kind=torch.tensor([0]), tgt_cam=torch.tensor([-1]), log_id=["abcdefgh-0000"],
+                     moment=torch.tensor([seed]), has_other=torch.tensor([has_other]), context=b["target"].clone())
+            for key in SD.OTHER_KEYS:
+                if key in b and torch.is_tensor(b[key]):
+                    b[f"other_{key}"] = b[key].clone()
+            b["other_paste"] = 255 - b["paste"]
+            b["other_target"] = 255 - b["target"]
+            b["other_images"] = b["images"].flip(-1)
+            return b
+
+        model = tiny_model(paste=True).eval()
+        nn.init.normal_(model.dit.head.head.weight, std=0.2)
+        with tempfile.TemporaryDirectory() as tmp:
+            task = Stage2DiffusionTask({"run_dir": tmp, "data": {"root": "unused", "kinds": "chase", "paste_root": "x"},
+                                        "model": {"dit": "tiny", "paste": {"enabled": True}},
+                                        "sample": {"steps": 2, "clips": 2, "swap_clips": 1}})
+            task.step = 3
+            numbers = task.evaluate(model, [clip(1), clip(2), clip(3, has_other=False)], torch.device("cpu"))
+            files = sorted(os.listdir(os.path.join(tmp, "samples", "step_00000003", "chase")))
+            self.assertEqual(len(files), 4, files)                       # two sampled clips, a video and a sheet each
+        conditions = ("right", "no_feat", "other_feat", "no_paste", "other_paste", "none")
+        for group in ("chk", "chk_hi", "chk_obj"):
+            for name in conditions:
+                self.assertIn(f"{group}/{name}", numbers)
+        for key in ("loss_chase", "psnr_chase", "psnr_seen_chase", "psnr_all_chase", "psnr_input_chase",
+                    "psnr_input_seen_chase", "psnr_vae_chase", "swap_to_other", "swap_to_own"):
+            self.assertIn(key, numbers)
+        self.assertEqual(numbers["chk_clips"], 2.0)          # the clip without a partner is in none of the means
+        # with a partner for every clip, the check with the right conditions is the evaluation loss
+        task.run_dir = None
+        paired = task.evaluate(model, [clip(1), clip(2)], torch.device("cpu"))
+        self.assertAlmostEqual(paired["chk/right"], paired["loss_chase"], places=6)
+        self.assertAlmostEqual(paired["chk/right"], numbers["chk/right"], places=6)
+        # the conditions are told apart: an untrained model already reacts to the pasted image
+        self.assertNotAlmostEqual(numbers["chk/right"], numbers["chk/no_paste"], places=6)
+        self.assertNotAlmostEqual(numbers["chk/right"], numbers["chk/other_paste"], places=6)
+        self.assertIn("check", task.summary(numbers))
+        # a model without the pasted input (an old checkpoint) gets the feature conditions only
+        plain = Stage2DiffusionTask({"data": {"root": "unused"}, "model": {"dit": "tiny"}})
+        b = clip(1)
+        m = tiny_model().eval()
+        lat = m.latents_of(b)
+        check = plain.condition_check(m, b, lat, torch.randn_like(lat), plain.loss_weight(b, "fill"))
+        self.assertEqual(set(check), {"right", "no_feat", "other_feat"})
 
 
 if __name__ == "__main__":

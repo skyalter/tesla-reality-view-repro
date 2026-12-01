@@ -16,6 +16,13 @@ latent frame. ``use_depth=False`` leaves only the ray and the time (nothing from
 Target rays. One Pluecker ray per 16 x 16 pixel block of the target image, in the ego frame; added to the
 patch embedding of the diffusion backbone. Its last layer starts at zero.
 
+Pasted image (optional, ``paste_channels`` > 0). A rendering of the target view, encoded by the video
+autoencoder, with maps that say where it has content and how far it is trusted, is laid over the noisy latents
+position by position: a convolution with the geometry of the backbone's patch embedding turns it into one
+vector per token, which is added to the patch embedding. This is the same computation as widening the patch
+embedding by these channels, but the pretrained layer stays as it is (and frozen), the new weights are a
+module of their own that always trains, and a checkpoint made without it still loads.
+
 Conventions as everywhere in this project: poses are camera -> reference, OpenCV camera axes, metres;
 intrinsics have integer pixel centres.
 """
@@ -169,7 +176,7 @@ class Conditioner(nn.Module):
     """
 
     def __init__(self, feat_dim: int, n_levels: int = 4, dim: int = 1536, patch_hw=(28, 37), n_cams: int = 7,
-                 n_slots: int = 2, use_depth: bool = True):
+                 n_slots: int = 2, use_depth: bool = True, paste_channels: int = 0, patch_size=(1, 2, 2)):
         super().__init__()
         self.patch_hw = tuple(patch_hw)
         self.grid = merged_grid(patch_hw)
@@ -185,6 +192,9 @@ class Conditioner(nn.Module):
         self.target = nn.Sequential(nn.Linear(TARGET_RAY_DIM, dim), nn.SiLU(), nn.Linear(dim, dim))
         nn.init.zeros_(self.target[-1].weight)
         nn.init.zeros_(self.target[-1].bias)
+        self.paste_channels = int(paste_channels)
+        self.paste = (nn.Conv3d(self.paste_channels, dim, kernel_size=tuple(patch_size), stride=tuple(patch_size))
+                      if self.paste_channels else None)
 
     def feature_tokens(self, pooled, cam_id, slot) -> torch.Tensor:
         """pooled (M, N, L, n_levels * feat_dim) from ``pool_features``; cam_id, slot (M, N) -> (M, N * L, dim)."""
@@ -202,3 +212,23 @@ class Conditioner(nn.Module):
         """rays (B, hw, TARGET_RAY_DIM) -> (B, n_frames * hw, dim): the same for every latent frame."""
         x = self.target(rays.to(self.target[0].weight.dtype))
         return x.unsqueeze(1).expand(-1, n_frames, -1, -1).reshape(x.shape[0], -1, x.shape[-1])
+
+    def init_paste(self, patch_embedding: nn.Conv3d, scale: float = 0.1, noise: float = 0.1) -> None:
+        """Start the pasted-image convolution relative to the backbone's patch embedding W (standard
+        deviation s): every weight is random with standard deviation ``noise`` x s, and the first channels
+        (the latents of the pasted image) get ``scale`` x W on top, the way the backbone reads a latent.
+        Nothing starts at zero, so the new path is there from the first step; but it starts small: with
+        the full W the pasted latent and the noisy latent land in the same directions at the same size,
+        which throws the pretrained network off (measured: see specs). The bias starts at zero."""
+        if self.paste is None:
+            return
+        w = patch_embedding.weight.detach()
+        n = min(w.shape[1], self.paste.weight.shape[1])
+        with torch.no_grad():
+            nn.init.normal_(self.paste.weight, std=float(w.std()) * noise)
+            self.paste.weight[:, :n] += w[:, :n].to(self.paste.weight.dtype) * scale
+            nn.init.zeros_(self.paste.bias)
+
+    def paste_embedding(self, x: torch.Tensor) -> torch.Tensor:
+        """x (B, paste_channels, F, h, w) on the latent grid -> (B, F * h/2 * w/2, dim)."""
+        return self.paste(x.to(self.paste.weight.dtype)).flatten(2).transpose(1, 2)

@@ -1,0 +1,10 @@
+# Stage 2, inpainting, version "blank" at the full size: 832x480, 41 frames (2 s), 8,000 steps. Everything else
+# as configs/stage2_inpaint_blank.yaml.
+base: stage2_inpaint_blank.yaml
+total_steps: 8000
+eval_every: 1000
+keep_every: 2000
+
+data:
+  clip_frames: 41
+  size: [832, 480]

@@ -1,0 +1,6 @@
+# Stage 2, inpainting, version "blank": the pasted image is rendered from the present and the past only, the
+# target is the usual rendering (two more seconds of the future merged in). Where the target has no content
+# the model is trained to draw the background colour. Places that only the future saw are not scored. The
+# only difference to configs/stage2_inpaint_fill.yaml is loss.empty.
+base: stage2_paste.yaml
+loss: {empty: blank, future: skip}

@@ -13,7 +13,8 @@
 #   targets      render the chase-camera images of a list of logs with the head      --gpus N
 # Stage 2
 #   frames       cut the photos of all cameras to the picture size of the diffusion model   CPU only
-#   diffusion    train the diffusion model (--config stage2_blank or stage2_fill)    --gpus N
+#   diffusion    train the diffusion model (--config NAME, for example stage2_copy,  --gpus N
+#                stage2_inpaint_blank, stage2_inpaint_fill; the last two need --paste)
 #   sample       sample videos from a trained diffusion model (--run NAME)           1 GPU
 #
 # Options
@@ -42,6 +43,8 @@
 #                  (frames takes --logs and --first only together with --split)
 #   --chase NAME   name of the targets job whose images are the chase targets (diffusion, sample)
 #                                                 default targets_v1
+#   --paste NAME   name of the targets job whose images are pasted onto the model's input (diffusion, sample;
+#                  configurations with model.paste)        default: the chase targets themselves
 #   --video NAME   name of the frames job whose photos are used (diffusion, sample)   default video_v1
 #   --run NAME     run name of the diffusion training to sample from (sample)
 #   --after JOBID  start only after that job has finished successfully
@@ -65,7 +68,7 @@ case "$JOB" in
 esac
 
 GPU="" GPUS=8 CPUS="" HOURS="" NAME="" CONFIG="" BACKBONE="stage1_backbone" HEAD="stage1_head" AFTER="" DRY_RUN=0
-SPLIT="" LOGS="" FIRST="" CHASE="targets_v1" VIDEO="video_v1" RUN=""
+SPLIT="" LOGS="" FIRST="" CHASE="targets_v1" VIDEO="video_v1" RUN="" PASTE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --gpu) GPU="$2"; shift 2 ;;
@@ -80,6 +83,7 @@ while [ $# -gt 0 ]; do
     --logs) LOGS="$2"; shift 2 ;;
     --first) FIRST="$2"; shift 2 ;;
     --chase) CHASE="$2"; shift 2 ;;
+    --paste) PASTE="$2"; shift 2 ;;
     --video) VIDEO="$2"; shift 2 ;;
     --run) RUN="$2"; shift 2 ;;
     --after) AFTER="$2"; shift 2 ;;
@@ -97,7 +101,7 @@ RUNS="${RV_RUNS:-$RV_SCRATCH/runs}"
 if [ -z "$CONFIG" ]; then
   case "$JOB" in
     head) CONFIG=stage1_head ;;
-    diffusion) echo "diffusion needs --config: stage2_blank or stage2_fill" >&2; exit 2 ;;
+    diffusion) echo "diffusion needs --config: a file in configs/ without .yaml, for example stage2_inpaint_blank" >&2; exit 2 ;;
     *) CONFIG=stage1_backbone ;;
   esac
 fi
@@ -162,13 +166,19 @@ case "$JOB" in
     need "$RV_WEIGHTS/wan2.1-t2v-1.3b/diffusion_pytorch_model.safetensors" \
          "download the Wan2.1 weights: python scripts/download_weights.py --dest $RV_WEIGHTS --set stage2"
     need "$RUNS/$HEAD/last.pt" "train the Gaussian head first, or name its run with --head"
+    case "$CONFIG" in
+      stage2_inpaint*) [ -n "$PASTE" ] || { echo "$CONFIG needs --paste NAME: the targets job whose images are pasted (rendered with --context -40 -20 0)" >&2; exit 2; } ;;
+      stage2_copy) [ -z "$PASTE" ] || { echo "stage2_copy pastes the chase targets themselves: leave out --paste" >&2; exit 2; } ;;
+    esac
     if [ -z "$AFTER" ]; then
+      [ -z "$PASTE" ] || need "$RV_SCRATCH/targets/$PASTE/train" "render the images to paste first (targets job with --name $PASTE)"
       need "$RV_SCRATCH/targets/$CHASE/train" "render the chase targets first (targets job), or name them with --chase"
       need "$RV_SCRATCH/video/$VIDEO/train" "cut the photos first (frames job), or name them with --video"
       case " $* " in
         *" data.eval_logs=null "*) ;;     # no evaluation: the tuning logs are not needed
         *) need "$RV_SCRATCH/targets/$CHASE/val" "the evaluation needs the chase targets of the tuning logs: targets --split val (or pass -- data.eval_logs=null)"
-           need "$RV_SCRATCH/video/$VIDEO/val" "the evaluation needs the photos of the tuning logs: frames (or pass -- data.eval_logs=null)" ;;
+           need "$RV_SCRATCH/video/$VIDEO/val" "the evaluation needs the photos of the tuning logs: frames (or pass -- data.eval_logs=null)"
+           [ -z "$PASTE" ] || need "$RV_SCRATCH/targets/$PASTE/val" "the evaluation needs the images to paste of the tuning logs: targets --split val --name $PASTE" ;;
       esac
     fi
     ;;
@@ -178,12 +188,16 @@ case "$JOB" in
     RESOURCES=(--gpus-per-node="$GPU:1" -c "$CPUS" --mem=64G)
     [ -n "$AFTER" ] || need "$RUNS/$RUN/last.pt" "train the diffusion model first, or name its run with --run"
     need "$RUNS/$HEAD/last.pt" "the Gaussian head the diffusion model was trained with; name its run with --head"
+    if [ -n "$PASTE" ]; then
+      need "$RV_SCRATCH/targets/$PASTE/train" "no such images to paste; --paste takes the name of a targets job"
+      need "$RV_SCRATCH/targets/$PASTE/val" "the images to paste of the tuning logs: targets --split val --name $PASTE"
+    fi
     ;;
 esac
 MINUTES="$(awk -v h="$HOURS" 'BEGIN { m = int(h * 60 + 0.5); print (m < 5 ? 5 : m) }')"
 
 # sbatch splits --export at commas.
-for value in "$NAME" "$CONFIG" "$BACKBONE" "$HEAD" "$SPLIT" "$LOGS" "$FIRST" "$CHASE" "$VIDEO" "$RUN" "$RV_SCRATCH" "$HOME"; do
+for value in "$NAME" "$CONFIG" "$BACKBONE" "$HEAD" "$SPLIT" "$LOGS" "$FIRST" "$CHASE" "$VIDEO" "$PASTE" "$RUN" "$RV_SCRATCH" "$HOME"; do
   case "$value" in *,*) echo "a name or path given to a job cannot contain a comma: $value" >&2; exit 2 ;; esac
 done
 
@@ -210,7 +224,7 @@ LOG_DIR="$HOME/Reality_View/logs"
 SBATCH=(sbatch --parsable -A "$RV_ACCOUNT" -p "$RV_PARTITION" "${RESOURCES[@]}" -t "$MINUTES"
         -J "rv-$JOB-$NAME" -o "$LOG_DIR/${JOB}_${NAME}_%j.log")
 [ -z "$AFTER" ] || SBATCH+=(--dependency="afterok:$AFTER")
-SBATCH+=(--export="ALL,RV_CODE=$CODE,RV_CODE_VERSION=$COMMIT,RV_JOB=$JOB,RV_RUN_NAME=$NAME,RV_CONFIG=$CONFIG,RV_GPUS=$GPUS,RV_MINUTES=$MINUTES,RV_LOG_DIR=$LOG_DIR,RV_BACKBONE_RUN=$BACKBONE,RV_HEAD_RUN=$HEAD,RV_SPLIT=$SPLIT,RV_LOGS=$LOGS,RV_FIRST=$FIRST,RV_CHASE_RUN=$CHASE,RV_VIDEO_RUN=$VIDEO,RV_SAMPLE_RUN=$RUN"
+SBATCH+=(--export="ALL,RV_CODE=$CODE,RV_CODE_VERSION=$COMMIT,RV_JOB=$JOB,RV_RUN_NAME=$NAME,RV_CONFIG=$CONFIG,RV_GPUS=$GPUS,RV_MINUTES=$MINUTES,RV_LOG_DIR=$LOG_DIR,RV_BACKBONE_RUN=$BACKBONE,RV_HEAD_RUN=$HEAD,RV_SPLIT=$SPLIT,RV_LOGS=$LOGS,RV_FIRST=$FIRST,RV_CHASE_RUN=$CHASE,RV_VIDEO_RUN=$VIDEO,RV_PASTE_RUN=$PASTE,RV_SAMPLE_RUN=$RUN"
          "$CODE/lighthouse/jobs/$JOB.sh" "$@")
 
 if [ "$DRY_RUN" = 1 ]; then

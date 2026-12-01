@@ -12,6 +12,14 @@ Batch keys used here (B = samples): images (B, M, N, 3, H, W) uint8, K, ref_T_ca
 each moment's own reference (what the backbone was trained with), dt (B, M, N), cam_id, slot (B, M, N),
 view_valid (B, N) bool, clip_T_cam (B, M, N, 4, 4), src_time (B, M, N), target (B, T, 3, Ht, Wt) uint8 (or
 ``latents``), tgt_clip_T_cam (B, F, 4, 4), tgt_K (B, 3, 3), tgt_ego_T_cam (B, 4, 4), tgt_time (B, F).
+
+With ``paste=True`` the model has a second, position-aligned input: a rendering of the target view that is
+laid over the noisy latents (see ``Conditioner``). Its batch keys: paste (B, T, 3, Ht, Wt) uint8 (or
+``paste_latents``), paste_content and paste_conf (B, T, h, w) in 0..1 on the latent grid (share of the
+position where the rendering has content; its confidence). ``paste_is_target`` (B,) bool says that the pasted
+image is the target itself, so its latents are not computed twice. The pasted input has
+``PASTE_CHANNELS`` = 16 latent channels + 3 maps (given at all, content, confidence); a sample whose pasted
+image is dropped gets zeros in all of them.
 """
 from __future__ import annotations
 
@@ -25,6 +33,15 @@ from .condition import Conditioner, pool_features, target_rays, token_geometry, 
 from .wan_dit import CONFIGS, WanDiT
 
 SCOPES = ("adapters", "adapters+self_attn", "full")
+PASTE_MAPS = 3            # given at all, share with content, confidence
+
+
+def frame_pool(x: torch.Tensor, stride: int = 4) -> torch.Tensor:
+    """Per-frame maps (B, T, h, w), T = 1 + stride k -> per-latent-frame maps (B, 1 + k, h, w): the first
+    frame alone, then the mean of every ``stride`` frames (as the video autoencoder groups them)."""
+    B, T, h, w = x.shape
+    rest = x[:, 1:].reshape(B, (T - 1) // stride, stride, h, w).mean(dim=2)
+    return torch.cat([x[:, :1], rest], dim=1)
 
 
 class VideoVAE(nn.Module):
@@ -88,20 +105,26 @@ class Stage2Model(nn.Module):
         scope: which parameters train, one of ``SCOPES``.
         amp_dtype: autocast dtype of the conditioner and the diffusion backbone on the GPU; None = float32.
         moment_chunk: conditioning moments per pass of the stage-1 network (memory).
+        paste: the model takes a pasted rendering of the target view as a second input (see the module text).
+        paste_init_scale, paste_init_noise: how the new input layer starts (``Conditioner.init_paste``).
     """
 
     def __init__(self, stage1: nn.Module, dit: WanDiT, vae: Optional[nn.Module], text: torch.Tensor, *,
                  cond_every: int = 2, use_depth: bool = True, scope: str = "adapters+self_attn",
                  amp_dtype: Optional[torch.dtype] = torch.bfloat16, moment_chunk: int = 2, n_cams: int = 7,
-                 n_slots: int = 2):
+                 n_slots: int = 2, paste: bool = False, paste_init_scale: float = 0.1,
+                 paste_init_noise: float = 0.1):
         super().__init__()
         self.stage1 = stage1.requires_grad_(False).eval()
         self.dit = dit
         self.vae = vae
         self.register_buffer("text", text.float(), persistent=False)
         bb = stage1.backbone
+        self.paste = bool(paste)
+        self.paste_channels = dit.out_dim + PASTE_MAPS if self.paste else 0
         self.cond = Conditioner(2 * bb.embed_dim, len(bb.out_layers), dit.dim, n_cams=n_cams, n_slots=n_slots,
-                                use_depth=use_depth)
+                                use_depth=use_depth, paste_channels=self.paste_channels, patch_size=dit.patch_size)
+        self.cond.init_paste(dit.patch_embedding, paste_init_scale, paste_init_noise)
         self.cond_every = int(cond_every)
         self.amp_dtype = amp_dtype
         self.moment_chunk = int(moment_chunk)
@@ -169,8 +192,8 @@ class Stage2Model(nn.Module):
             del out
         return torch.cat(pooled), torch.cat(log_depth)
 
-    def conditions(self, batch: dict, n_latent: int, tgt_hw, drop: Optional[torch.Tensor] = None):
-        """(feat_tokens (B, F, N * L, dim), feat_mask (B, N * L) bool, extra (B, F * hw, dim))."""
+    def feature_conditions(self, batch: dict, n_latent: int, tgt_hw, drop: Optional[torch.Tensor] = None):
+        """The camera feature tokens: (feat_tokens (B, F, N * L, dim), feat_mask (B, N * L) bool or None)."""
         images = batch["images"]
         B, M, N = images.shape[:3]
         dev = images.device
@@ -203,11 +226,52 @@ class Stage2Model(nn.Module):
             tokens.append(full)
             masks.append(mask)
         feat_mask = torch.stack(masks)
+        return torch.stack(tokens), (None if bool(feat_mask.all()) else feat_mask)
+
+    @torch.no_grad()
+    def paste_input(self, batch: dict, latents: Optional[torch.Tensor] = None,
+                    drop: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """The pasted rendering on the latent grid: (B, 16 + PASTE_MAPS, F, h, w), single precision.
+
+        ``latents``: the target latents, used instead of encoding again for the samples whose pasted image
+        is the target itself (``paste_is_target``). ``drop`` (B,) bool: samples that get zeros everywhere
+        (no pasted image)."""
+        if "paste_latents" in batch:
+            z = batch["paste_latents"].float()
+        else:
+            same = batch.get("paste_is_target")
+            if latents is not None and same is not None and bool(same.all()):
+                z = latents.float()
+            else:
+                z = self.vae.encode(batch["paste"])
+        maps = [torch.ones_like(z[:, 0]), frame_pool(batch["paste_content"].float()),
+                frame_pool(batch["paste_conf"].float())]
+        x = torch.cat([z, torch.stack(maps, dim=1).to(z.dtype)], dim=1)
+        if drop is not None:
+            x = x * (~drop.to(x.device)).to(x.dtype).view(-1, 1, 1, 1, 1)
+        return x
+
+    def extra_embedding(self, batch: dict, n_latent: int, tgt_hw, paste_input: Optional[torch.Tensor] = None):
+        """What is added to the patch embedding, (B, F * hw, dim): the target-camera rays and, for a model
+        with a pasted input, the pasted rendering (``paste_input`` None = zeros: no pasted image)."""
         rays = target_rays(batch["tgt_K"], batch["tgt_ego_T_cam"], tgt_hw,
                            patch_px=self.vae_stride * self.dit.patch_size[1])
+        dev = rays.device
         with self._autocast(dev):
             extra = self.cond.target_embedding(rays, n_latent).float()
-        return torch.stack(tokens), (None if bool(feat_mask.all()) else feat_mask), extra
+            if self.paste:
+                if paste_input is None:
+                    paste_input = torch.zeros(rays.shape[0], self.paste_channels, n_latent,
+                                              tgt_hw[0] // self.vae_stride, tgt_hw[1] // self.vae_stride, device=dev)
+                extra = extra + self.cond.paste_embedding(paste_input).float()
+        return extra
+
+    def conditions(self, batch: dict, n_latent: int, tgt_hw, drop: Optional[torch.Tensor] = None,
+                   drop_paste: Optional[torch.Tensor] = None, latents: Optional[torch.Tensor] = None):
+        """(feat_tokens (B, F, N * L, dim), feat_mask (B, N * L) bool, extra (B, F * hw, dim))."""
+        feat_tokens, feat_mask = self.feature_conditions(batch, n_latent, tgt_hw, drop)
+        paste = self.paste_input(batch, latents, drop_paste) if self.paste else None
+        return feat_tokens, feat_mask, self.extra_embedding(batch, n_latent, tgt_hw, paste)
 
     @property
     def vae_stride(self) -> int:
@@ -224,36 +288,41 @@ class Stage2Model(nn.Module):
 
     # ------------------------------------------------------------------ training
     def forward(self, batch: dict, sigma: torch.Tensor, noise: Optional[torch.Tensor] = None,
-                drop: Optional[torch.Tensor] = None) -> dict:
+                drop: Optional[torch.Tensor] = None, drop_paste: Optional[torch.Tensor] = None) -> dict:
         """sigma (B,) noise levels; noise like the latents (drawn here when None); drop (B,) bool: samples
-        whose feature tokens are replaced by the null token."""
+        whose feature tokens are replaced by the null token; drop_paste (B,) bool: samples that get no
+        pasted image (a model with a pasted input only)."""
         latents = self.latents_of(batch)
         if noise is None:
             noise = torch.randn_like(latents)
         tgt_hw = (latents.shape[-2] * self.vae_stride, latents.shape[-1] * self.vae_stride)
-        feat_tokens, feat_mask, extra = self.conditions(batch, latents.shape[2], tgt_hw, drop)
+        feat_tokens, feat_mask, extra = self.conditions(batch, latents.shape[2], tgt_hw, drop, drop_paste, latents)
         pred = self.denoise(schedule.add_noise(latents, noise, sigma), sigma, feat_tokens, feat_mask, extra)
         return {"pred": pred, "target": schedule.velocity_target(latents, noise), "latents": latents}
 
     # ------------------------------------------------------------------ inference
     @torch.no_grad()
     def sample(self, batch: dict, n_frames: int, tgt_hw, steps: int = 50, guidance: float = 3.0, shift: float = 5.0,
-               generator=None, noise: Optional[torch.Tensor] = None) -> torch.Tensor:
+               generator=None, noise: Optional[torch.Tensor] = None, drop: Optional[torch.Tensor] = None,
+               drop_paste: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Latents (B, 16, F, h, w) of a video of ``n_frames`` frames at ``tgt_hw`` for the conditions in
-        ``batch``. ``guidance`` 1 = no guidance; otherwise null + guidance * (conditioned - null)."""
+        ``batch``. ``guidance`` 1 = no guidance; otherwise null + guidance * (conditioned - null), where
+        the null branch has neither the camera features nor a pasted image. ``drop`` / ``drop_paste`` (B,)
+        bool take the camera features / the pasted image away from the conditioned branch as well."""
         B = batch["images"].shape[0]
         dev = batch["images"].device
         F_lat = (n_frames - 1) // 4 + 1
         shape = (B, self.dit.out_dim, F_lat, tgt_hw[0] // self.vae_stride, tgt_hw[1] // self.vae_stride)
-        feat_tokens, feat_mask, extra = self.conditions(batch, F_lat, tgt_hw)
+        feat_tokens, feat_mask, extra = self.conditions(batch, F_lat, tgt_hw, drop, drop_paste)
         null_tokens = self.cond.null_token.float().expand_as(feat_tokens) if guidance != 1.0 else None
+        null_extra = self.extra_embedding(batch, F_lat, tgt_hw) if self.paste and guidance != 1.0 else extra
 
         def predict(x, t):
             sigma = t / schedule.NUM_TRAIN_STEPS
             v = self.denoise(x, sigma, feat_tokens, feat_mask, extra)
             if null_tokens is None:
                 return v
-            v0 = self.denoise(x, sigma, null_tokens, feat_mask, extra)
+            v0 = self.denoise(x, sigma, null_tokens, feat_mask, null_extra)
             return v0 + guidance * (v - v0)
 
         return schedule.sample_euler(predict, shape, steps, shift, generator=generator, device=dev, noise=noise)

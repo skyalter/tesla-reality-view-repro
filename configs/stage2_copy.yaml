@@ -1,0 +1,13 @@
+# Stage 2, the copy experiment: the pasted image is the target itself and every place counts in full (only
+# the ego vehicle does not). It asks one thing: does the pasted input reach the model, so that the output
+# follows it? Passed when the sample equals the pasted image and, with the image of another place pasted,
+# follows that one.
+base: stage2_paste.yaml
+total_steps: 2000
+eval_every: 250
+keep_every: 0
+
+data:
+  paste_root: ${RV_CHASE}
+
+loss: {mode: full}

@@ -2,6 +2,8 @@
 
     RV_CHASE_ROOT   output root of scripts/render_targets.py that contains RV_TEST_LOG
     RV_VIDEO_ROOT   output root of scripts/make_video_frames.py that contains RV_TEST_LOG
+    RV_PASTE_ROOT   optional: a second output root of scripts/render_targets.py for the same log, rendered from
+                    less (--context -40 -20 0); the test of the pasted images from another rendering needs it
 
 Skipped when they are not set.
 """
@@ -171,6 +173,79 @@ class Stage2DatasetRealData(unittest.TestCase):
         valid = b["view_valid"].numpy()
         np.testing.assert_array_equal(a["images"][:, valid].numpy(), b["images"][:, valid].numpy())
         np.testing.assert_array_equal(a["ref_T_cam"].numpy(), b["ref_T_cam"].numpy())
+
+    def chase_only(self, **kw):
+        from realityview.data.stage2_dataset import Stage2Dataset
+
+        return Stage2Dataset(_util.processed_root(), self.split, [self.log_id], chase_root=self.chase_root,
+                             kinds="chase", clip_frames=FRAMES, cond_every_frames=8, size=SIZE, **kw)
+
+    def test_pasting_the_target_itself(self):
+        ds = self.chase_only(paste_root=self.chase_root, with_objects=True)
+        self.assertEqual(ds.starts, self.chase_only().starts)
+        s, ref = ds[self.start], self.sample(-1)
+        np.testing.assert_array_equal(s["paste"].numpy(), ref["target"].numpy())
+        self.assertTrue(bool(s["paste_is_target"]))
+        np.testing.assert_array_equal(s["paste_conf"].numpy(), ref["conf"].numpy())
+        np.testing.assert_allclose(s["paste_content"].numpy(), 1.0 - ref["empty"].numpy(), atol=1e-6)
+        self.assertEqual(float(s["future"].abs().max()), 0.0)
+        self.assertEqual(tuple(s["objects"].shape), tuple(s["conf"].shape))
+        self.assertTrue(0.0 <= float(s["objects"].min()) and float(s["objects"].max()) <= 1.0)
+        self.assertGreaterEqual(float(s["travel"]), 0.0)
+        with self.assertRaises(ValueError):                 # a real camera has no rendering to paste
+            from realityview.data.stage2_dataset import Stage2Dataset
+
+            Stage2Dataset(_util.processed_root(), self.split, [self.log_id], chase_root=self.chase_root,
+                          video_root=self.video_root, paste_root=self.chase_root, clip_frames=FRAMES, size=SIZE)
+
+    def test_the_partner_clip(self):
+        from realityview.data.stage2_dataset import FEATURE_KEYS, PASTE_KEYS
+
+        ds = self.chase_only(paste_root=self.chase_root, with_other=True, min_shift_m=10.0, min_travel_m=1.0)
+        xy, travel, _ = ds.start_table()
+        self.assertEqual(len(xy), len(ds.starts))
+        moving = ds.moving_starts()
+        if not moving:
+            raise unittest.SkipTest("the vehicle never moves in this log")
+        k = moving[len(moving) // 2]
+        s = ds[k]
+        self.assertAlmostEqual(float(s["travel"]), float(travel[k]), places=3)
+        p = ds.partner(k)
+        if p is None:
+            self.assertFalse(bool(s["has_other"]))
+            np.testing.assert_array_equal(s["other_paste"].numpy(), s["paste"].numpy())
+            return
+        self.assertTrue(bool(s["has_other"]))
+        self.assertGreaterEqual(float(np.linalg.norm(xy[p] - xy[k])), 10.0)
+        self.assertGreaterEqual(float(travel[p]), 1.0)
+        other = ds._sample(p)
+        for key in FEATURE_KEYS + PASTE_KEYS + ("target",):
+            np.testing.assert_array_equal(np.asarray(s[f"other_{key}"]), np.asarray(other[key]), err_msg=key)
+        self.assertEqual(int(s["other_moment"]), ds.starts[p][1])
+        self.assertFalse(np.array_equal(s["other_paste"].numpy(), s["paste"].numpy()))
+
+    def test_pasting_a_rendering_from_less(self):
+        root = os.environ.get("RV_PASTE_ROOT")
+        if not root or not os.path.isdir(os.path.join(root, self.split, self.log_id)):
+            raise unittest.SkipTest("RV_PASTE_ROOT not set or without this log")
+        from realityview.data.stage2_dataset import fit_image
+
+        ds = self.chase_only(paste_root=root)
+        s, ref = ds[self.start], self.sample(-1)
+        np.testing.assert_array_equal(s["target"].numpy(), ref["target"].numpy())
+        self.assertFalse(bool(s["paste_is_target"]))
+        li, i0 = ds.starts[self.start]
+        self.assertEqual(ds.paste[li]["ts"][i0], ds.chase[li]["ts"][i0])        # the same frames in both
+        t = ds.paste[li]["ts"][i0]
+        img = fit_image(cv2.imread(os.path.join(root, self.split, self.log_id, "rgb", f"{t}.jpg")), SIZE)[:, :, ::-1]
+        np.testing.assert_array_equal(s["paste"][0].permute(1, 2, 0).numpy(), img)
+        content, future, empty = s["paste_content"].numpy(), s["future"].numpy(), s["empty"].numpy()
+        # what only the future saw: content in the target, none in the pasted image; never more than either
+        self.assertGreater(float(future.mean()), 0.0)
+        self.assertTrue(bool((future <= 1.0 - empty + 1e-5).all()))
+        self.assertTrue(bool((future <= 1.0 - content + 1e-5).all()))
+        # a rendering from fewer moments has less content
+        self.assertLess(float(content.mean()), float((1.0 - empty).mean()))
 
 
 if __name__ == "__main__":

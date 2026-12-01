@@ -19,6 +19,33 @@ real camera is removed from the inputs and drawn from the others), the loss at t
 a sampled video. Numbers and pictures are kept apart for the two kinds: <run_dir>/samples/step_<n>/chase/
 and .../real/ hold, per clip, an .mp4 and a .jpg sheet of four frames with the panels
 [front-center photo | target | sample] (the photo only when the video frames are there).
+
+Pasted input (``model.paste.enabled``, chase samples only, ``data.paste_root``): a rendering of the chase view
+is laid over the model's input position by position; the camera features stay. Three set-ups share it:
+    copy             the pasted image is the target (paste_root = chase_root), ``loss.mode: full``
+    inpaint, blank   the pasted image is rendered from the present and the past only, the target from two
+                     more seconds; ``loss.empty: blank``; places only the future saw are not scored
+    inpaint, fill    the same with ``loss.empty: fill``
+
+The check that every evaluation makes (``condition_check``): on clips in which the vehicle moves, the loss
+at fixed noise with the right conditions, without them, and with those of another place (a partner clip
+chosen by distance driven), the pasted image and the camera features each on their own; the same on object
+boxes only. And, per sampled clip, a second sample with the partner's pasted image: it has to follow that
+image, not the camera features. Keys in ``eval_log.jsonl``:
+    loss_chase                 right conditions, noise 0.3 / 0.6 / 0.9 (the levels of earlier runs; the clips
+                               are theirs too unless data.eval_moving is on)
+    chk/<condition>            the same noise levels; conditions: right, no_feat, other_feat and, with a
+                               pasted input, no_paste, other_paste, none
+    chk_hi/<condition>         noise 0.98
+    chk_obj/<condition>        all four noise levels, object boxes only
+    psnr_chase                 sample against target, trusted places
+    psnr_seen_chase            the same without the places only the future saw
+    psnr_all_chase             everything but the ego vehicle
+    psnr_input_chase           the pasted image against the target, trusted places (what doing nothing gives)
+    psnr_input_seen_chase      the same without the places only the future saw (compare with psnr_seen_chase)
+    psnr_vae_chase             the target through the autoencoder and back, trusted places (the ceiling)
+    swap_to_other, swap_to_own the sample made with the partner's pasted image against the partner's target
+                               and against the clip's own, everything but the ego vehicle
 """
 from __future__ import annotations
 
@@ -55,6 +82,14 @@ DEFAULTS = {
         "lr_new": 1.0e-4,
         "lr_pretrained": 1.0e-5,
         "drop_prob": 0.1,               # share of samples trained without the feature tokens (for guidance)
+        "paste": {
+            "enabled": False,           # the model takes a pasted rendering as a second input
+            "init_scale": 0.1,          # the pasted latents start with the patch-embedding weights times this
+            "init_noise": 0.1,          # ... plus, like the maps, random weights of this relative size
+            "lr": None,                 # learning rate of the new input layer; None = lr_new
+            "drop_prob": 0.1,           # share of samples trained without the pasted image
+            "drop_both": 0.05,          # share trained with neither (part of both shares above)
+        },
         "shift": 5.0,                   # noise-level shift of training
         "sigma_weighting": "bell",      # bell | none
     },
@@ -62,6 +97,10 @@ DEFAULTS = {
         "root": None,                   # processed root (.../av2_v1)
         "chase_root": None,             # output of scripts/render_targets.py
         "video_root": None,             # output of scripts/make_video_frames.py
+        "paste_root": None,             # output of scripts/render_targets.py whose images are pasted (model.paste)
+        "eval_moving": False,           # evaluation clips only from those in which the vehicle moves
+        "min_travel_m": 3.0,            # ... at least this far over the clip
+        "min_shift_m": 15.0,            # evaluation: "another place" starts at least this far away
         "kinds": "both",                # both | chase | real
         "train_split": "train",
         "train_logs": "data_lists/av2_train_stage1.txt",
@@ -84,8 +123,12 @@ DEFAULTS = {
         "c_ref": 0.5,           # confidence at which the weight reaches 1
         "alpha_min": 0.5,       # rendered opacity below this = not trusted (confidence 0)
         "empty_alpha": 0.05,    # rendered opacity below this = no content (the plain background colour)
+        "mode": "confidence",   # confidence | full (every place counts in full, only the ego vehicle does not)
+        "future": "skip",       # skip | keep: places the target shows but the pasted image cannot know
     },
-    "sample": {"steps": 30, "guidance": 3.0, "shift": 5.0, "enabled": True},
+    # clips: how many evaluation clips get a sampled video (None = all); swap_clips: how many of them also
+    # get a sample with the partner's pasted image
+    "sample": {"steps": 30, "guidance": 3.0, "shift": 5.0, "enabled": True, "clips": None, "swap_clips": 2},
 }
 
 
@@ -123,8 +166,19 @@ def to_pixels(x: torch.Tensor, n_frames: int, hw) -> torch.Tensor:
     return torch.nn.functional.interpolate(x[:, None].float(), size=tuple(hw), mode="nearest")[:, 0]
 
 
+CHECK_SIGMAS = (0.3, 0.6, 0.9, 0.98)     # the first three are the levels of ``loss_chase``; the last is "hi"
+
+
+def psnr_where(a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor):
+    """PSNR of two uint8 videos (T, 3, H, W) over the pixels of ``mask`` (T, H, W) bool; None if empty."""
+    if not bool(mask.any()):
+        return None
+    err = (a.float() - b.float()).pow(2).mean(dim=1)[mask].mean()
+    return float(10.0 * torch.log10(255.0 ** 2 / err.clamp(min=1e-6)))
+
+
 def picture_metrics(video: torch.Tensor, target: torch.Tensor, conf: torch.Tensor, empty: torch.Tensor,
-                    supervise: torch.Tensor, chase: bool, c_ref: float = 0.5) -> dict:
+                    supervise: torch.Tensor, chase: bool, c_ref: float = 0.5, future: torch.Tensor | None = None) -> dict:
     """Numbers of one sampled clip against its target, in pixels.
 
         video, target  (T, 3, H, W) uint8
@@ -148,7 +202,9 @@ def picture_metrics(video: torch.Tensor, target: torch.Tensor, conf: torch.Tenso
     else:
         trusted = keep & (to_pixels(conf, T, (H, W)) >= c_ref)
         blank = keep & (to_pixels(empty, T, (H, W)) > 0.999)
-        out = {"psnr": psnr(trusted), "empty_share": float(blank.float().mean())}
+        out = {"psnr": psnr(trusted), "psnr_all": psnr(keep), "empty_share": float(blank.float().mean())}
+        if future is not None:
+            out["psnr_seen"] = psnr(trusted & (to_pixels(future, T, (H, W)) < 0.001))
         if bool(blank.any()):
             where = blank[:, None].expand(-1, 3, -1, -1)
             colour = torch.stack([t[:, c][blank].median() for c in range(3)])
@@ -166,6 +222,15 @@ class Stage2DiffusionTask:
         self.s = merge(DEFAULTS["sample"], cfg.get("sample") or {})
         if self.l["empty"] not in D.EMPTY_MODES:
             raise ValueError(f"loss.empty must be one of {D.EMPTY_MODES}, not {self.l['empty']!r}")
+        if self.l["mode"] not in D.WEIGHT_MODES:
+            raise ValueError(f"loss.mode must be one of {D.WEIGHT_MODES}, not {self.l['mode']!r}")
+        if self.l["future"] not in ("skip", "keep"):
+            raise ValueError(f"loss.future must be skip or keep, not {self.l['future']!r}")
+        self.paste = bool(self.m["paste"]["enabled"])
+        if self.paste and (self.d["kinds"] != "chase" or not self.d["paste_root"]):
+            raise ValueError("model.paste.enabled needs data.kinds=chase and data.paste_root")
+        if not self.paste:
+            self.d["paste_root"] = None
         if not self.d["root"]:
             raise ValueError("data.root is not set")
         if self.m["dit"] != "tiny" and not self.m["weights_root"]:
@@ -212,7 +277,9 @@ class Stage2DiffusionTask:
             text = load_file(prompt)["prompt"].float()
             vae = VideoVAE(os.path.join(folder, "Wan2.1_VAE.pth"))
         model = Stage2Model(self.build_stage1(), dit, vae, text, cond_every=m["cond_every"], use_depth=m["use_depth"],
-                            scope=m["scope"], amp_dtype=torch.bfloat16 if m["amp"] else None)
+                            scope=m["scope"], amp_dtype=torch.bfloat16 if m["amp"] else None,
+                            paste=self.paste, paste_init_scale=float(m["paste"]["init_scale"]),
+                            paste_init_noise=float(m["paste"]["init_noise"]))
         self.checkpoint_skip = model.frozen_prefixes()
         return model
 
@@ -224,7 +291,14 @@ class Stage2DiffusionTask:
 
     def param_groups(self, model):
         parts = model.param_groups()
+        paste = list(model.cond.paste.parameters()) if model.cond.paste is not None else []
+        if paste and self.m["paste"]["lr"]:
+            ids = {id(p) for p in paste}
+            parts["new"] = [p for p in parts["new"] if id(p) not in ids]
+        else:
+            paste = []
         groups = [{"name": "new", "params": parts["new"], "lr": self.m["lr_new"]},
+                  {"name": "paste", "params": paste, "lr": self.m["paste"]["lr"]},
                   {"name": "pretrained", "params": parts["pretrained"], "lr": self.m["lr_pretrained"]}]
         return [g for g in groups if g["params"]]
 
@@ -237,6 +311,7 @@ class Stage2DiffusionTask:
                     cond_every_frames=4 * int(self.m["cond_every"]), size=tuple(d["size"]),
                     start_stride=d["start_stride"], kinds=d["kinds"], alpha_min=self.l["alpha_min"],
                     empty_alpha=self.l["empty_alpha"], confidence=self.l["confidence"],
+                    paste_root=d["paste_root"], min_travel_m=d["min_travel_m"], min_shift_m=d["min_shift_m"],
                     input_offsets=tuple(d["input_offsets"]), front_center_mode=d["front_center_mode"])
         args.update(over)
         return Stage2Dataset(d["root"], split, logs, **args)
@@ -259,14 +334,26 @@ class Stage2DiffusionTask:
         if not self.d["eval_logs"]:
             return None
         dataset = self._dataset(self.d["eval_split"], self.eval_logs(), start_stride=1,
-                                with_context=bool(self.d["video_root"]))
+                                with_context=bool(self.d["video_root"]), with_objects=True, with_other=True)
         if dataset.skipped:
             raise RuntimeError(f"evaluation logs that are not ready: {dataset.skipped}")
         if not dataset.starts:
             raise RuntimeError("no evaluation clips: are the chase targets and the video frames complete?")
-        n = max(1, int(self.d["eval_clips"]))
-        starts = np.linspace(0, len(dataset.starts) - 1, n + 2)[1:-1].round().astype(int)
+        starts = self.eval_starts(dataset, self.d["eval_clips"], bool(self.d["eval_moving"]))
         return Subset(dataset, self.eval_choice(dataset.variants, starts))
+
+    @staticmethod
+    def eval_starts(dataset, n: int, moving: bool = True) -> list:
+        """``n`` clip starts spread evenly over all clips or, with ``moving``, over the clips in which the
+        vehicle moves (all clips if it never does): a clip at a standstill says nothing about whether the
+        model follows its conditions. Without ``moving`` the choice is that of the runs made before the
+        pasted input existed, so their numbers stay comparable."""
+        pool = (dataset.moving_starts() if moving else []) or list(range(len(dataset.starts)))
+        if not moving:
+            n = max(1, int(n))
+        else:
+            n = max(1, min(int(n), len(pool)))
+        return [pool[i] for i in np.linspace(0, len(pool) - 1, n + 2)[1:-1].round().astype(int)]
 
     @staticmethod
     def eval_choice(variants: list, starts) -> list:
@@ -298,14 +385,31 @@ class Stage2DiffusionTask:
         conf = D.temporal_pool(batch["conf"].float())
         supervise = batch["supervise"].float()[:, None].expand_as(conf)
         empty = D.temporal_pool(batch["empty"].float()) if "empty" in batch else None
-        return D.confidence_weight(conf, supervise, self.l["w_min"], self.l["c_ref"], empty, empty_mode or self.l["empty"])
+        future = (D.temporal_pool(batch["future"].float())
+                  if "future" in batch and self.l["future"] == "skip" else None)
+        return D.confidence_weight(conf, supervise, self.l["w_min"], self.l["c_ref"], empty, empty_mode or self.l["empty"],
+                                   future, self.l["mode"])
+
+    def draw_drops(self, B: int):
+        """Which samples train without the camera features and which without the pasted image: (drop,
+        drop_paste), each (B,) bool on the CPU; drop_paste is None for a model without a pasted input.
+        One number per sample decides: below ``paste.drop_both`` neither is given, then the rest of
+        ``drop_prob`` loses the features only, then the rest of ``paste.drop_prob`` the pasted image only."""
+        u = torch.rand(B)
+        p_feat = float(self.m["drop_prob"])
+        if not self.paste:
+            return u < p_feat, None
+        both = min(float(self.m["paste"]["drop_both"]), p_feat, float(self.m["paste"]["drop_prob"]))
+        p_paste = float(self.m["paste"]["drop_prob"])
+        return u < p_feat, (u < both) | ((u >= p_feat) & (u < p_feat + p_paste - both))
 
     def training_step(self, model, batch, step):
         B = batch["images"].shape[0]
         dev = batch["images"].device
         sigma, level_weight = schedule.draw_levels(B, self.m["shift"], self.m["sigma_weighting"], device=dev)
-        drop = (torch.rand(B) < self.m["drop_prob"]).to(dev)
-        out = model(batch, sigma, None, drop)
+        drop, drop_paste = self.draw_drops(B)
+        drop = drop.to(dev)
+        out = model(batch, sigma, None, drop, None if drop_paste is None else drop_paste.to(dev))
         weight = self.loss_weight(batch)
         loss, per = D.weighted_flow_loss(out["pred"], out["target"], weight, level_weight)
         logs = {"mean_weight": float(weight.mean()), "sigma": float(sigma.mean())}
@@ -319,61 +423,173 @@ class Stage2DiffusionTask:
 
     # ------------------------------------------------------------------ evaluation
     def summary(self, m: dict) -> str:
-        return "  ".join(f"{k} {v:.4f}" for k, v in m.items() if isinstance(v, float))
+        head = "  ".join(f"{k} {v:.4f}" for k, v in m.items() if isinstance(v, float) and "/" not in k)
+        check = "  ".join(f"{k} {v:.4f}" for k, v in m.items() if isinstance(v, float) and k.startswith("chk/"))
+        return head + ("\n    check (noise 0.3 / 0.6 / 0.9): " + check if check else "")
+
+    @staticmethod
+    def other_batch(batch: dict, keys) -> dict:
+        """``batch`` with the entries ``keys`` replaced by those of the partner clip (``other_<key>``)."""
+        return {**batch, **{key: batch[f"other_{key}"] for key in keys if f"other_{key}" in batch}}
+
+    @torch.no_grad()
+    def condition_check(self, model, batch: dict, latents: torch.Tensor, noise: torch.Tensor, weight: torch.Tensor,
+                        sigmas=CHECK_SIGMAS) -> dict:
+        """The loss of one clip (a batch of 1 with the ``other_`` entries of the dataset) under every
+        combination of conditions that says whether the model uses them.
+
+        Returns {condition: {sigma: (weighted error sum, weight sum, the same on object boxes)}} as floats.
+        Conditions: right; no_feat (null tokens), other_feat (the partner's camera inputs); with a pasted
+        input also no_paste (zeros), other_paste (the partner's rendering) and none (neither). Target and
+        noise are the same in all of them. The conditions are computed once and combined, so the stage-1
+        network runs twice per clip, not once per number."""
+        from ..data.stage2_dataset import FEATURE_KEYS, PASTE_KEYS
+
+        dev = latents.device
+        F_lat = latents.shape[2]
+        tgt_hw = (latents.shape[-2] * model.vae_stride, latents.shape[-1] * model.vae_stride)
+        has_other = bool(batch["has_other"][0]) if "has_other" in batch else False
+        one = torch.ones(latents.shape[0], dtype=torch.bool, device=dev)
+        feats = {"right": model.feature_conditions(batch, F_lat, tgt_hw),
+                 "none": model.feature_conditions(batch, F_lat, tgt_hw, one)}
+        if has_other:
+            feats["other"] = model.feature_conditions(self.other_batch(batch, FEATURE_KEYS), F_lat, tgt_hw)
+        if model.paste:
+            pastes = {"right": model.paste_input(batch, latents), "none": None}
+            if has_other:
+                pastes["other"] = model.paste_input(self.other_batch(batch, PASTE_KEYS))
+        else:
+            pastes = {"right": None}
+        extras = {k: model.extra_embedding(batch, F_lat, tgt_hw, v) for k, v in pastes.items()}
+        combos = {"right": ("right", "right"), "no_feat": ("none", "right"), "other_feat": ("other", "right")}
+        if model.paste:
+            combos.update({"no_paste": ("right", "none"), "other_paste": ("right", "other"), "none": ("none", "none")})
+        objects = weight * D.temporal_pool(batch["objects"].float()) if "objects" in batch else None
+        target = schedule.velocity_target(latents, noise)
+        out = {}
+        for name, (f, p) in combos.items():
+            if f not in feats or p not in extras:
+                continue
+            out[name] = {}
+            for s in sigmas:
+                sigma = torch.full((latents.shape[0],), float(s), device=dev)
+                pred = model.denoise(schedule.add_noise(latents, noise, sigma), sigma, *feats[f], extras[p])
+                num, den = D.weighted_error_sums(pred, target, weight)
+                row = [float(num.sum()), float(den.sum())]
+                if objects is not None:
+                    num, den = D.weighted_error_sums(pred, target, objects)
+                    row += [float(num.sum()), float(den.sum())]
+                out[name][float(s)] = tuple(row)
+        return out
+
+    @staticmethod
+    def check_numbers(checks: list) -> dict:
+        """Means over clips of what ``condition_check`` returned: chk/<c> (noise up to 0.9), chk_hi/<c>
+        (above), chk_obj/<c> (all levels, object boxes). A mean over clips and levels of per-clip losses,
+        like ``loss_chase``; for objects the sums are pooled first, since a clip may show none. Only clips
+        that have every condition count (one without a partner has no "other"), so that all conditions are
+        means over the same clips; chk_clips says how many those are."""
+        out = {}
+        names = sorted({name for c in checks for name in c})
+        checks = [c for c in checks if all(name in c for name in names)]
+        if checks:
+            out["chk_clips"] = float(len(checks))
+        for name in names:
+            rows = [c[name] for c in checks if name in c]
+            for key, pick in (("chk", lambda s: s <= 0.9), ("chk_hi", lambda s: s > 0.9)):
+                values = [r[s][0] / max(r[s][1], 1e-6) for r in rows for s in r if pick(s)]
+                if values:
+                    out[f"{key}/{name}"] = float(np.mean(values))
+            per_level = {}
+            for r in rows:
+                for s, v in r.items():
+                    if len(v) == 4:
+                        acc = per_level.setdefault(s, [0.0, 0.0])
+                        acc[0] += v[2]
+                        acc[1] += v[3]
+            values = [n / d for n, d in per_level.values() if d > 1e-3]
+            if values:
+                out[f"chk_obj/{name}"] = float(np.mean(values))
+        return out
 
     @torch.no_grad()
     def evaluate(self, model, loader, device) -> dict:
-        """One clip at a time (the trainer's ``eval_batch_size`` 1). Keys: loss, loss_chase, loss_real;
-        with sampling also psnr_chase (trusted places), psnr_real, empty_dist and empty_share (chase).
+        """One clip at a time (the trainer's ``eval_batch_size`` 1). The keys are listed in the module text.
 
-        The losses here always use the "fill" weights (trusted places only), whatever ``loss.empty`` is,
-        so that they mean the same in a "blank" and in a "fill" run and can be compared between them."""
+        The losses here always use the "fill" weights (trusted places only; everything but the ego vehicle
+        for ``loss.mode: full``), whatever ``loss.empty`` is, so that they mean the same in a "blank" and in
+        a "fill" run and can be compared between them."""
         sums, counts = {}, {}
 
         def add(key, value):
+            if value is None:
+                return
             sums[key] = sums.get(key, 0.0) + float(value)
             counts[key] = counts.get(key, 0) + 1
 
         out_dir = os.path.join(self.run_dir, "samples", f"step_{self.step:08d}") if self.run_dir else None
+        checks = []
+        n_sample = self.s["clips"]
         for n, batch in enumerate(loader):
             batch = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in batch.items()}
             if batch["images"].shape[0] != 1:
                 raise ValueError("stage-2 evaluation takes one clip at a time (eval_batch_size: 1)")
             gen = torch.Generator().manual_seed(1000 + n)
             latents = model.latents_of(batch)
-            batch_l = {**batch, "latents": latents}
             weight = self.loss_weight(batch, "fill")
             noise = torch.randn(latents.shape, generator=gen).to(device)
             chase = int(batch["kind"][0]) == 0
             name = "chase" if chase else "real"
-            for s in (0.3, 0.6, 0.9):
-                sigma = torch.full((latents.shape[0],), s, device=device)
-                out = model(batch_l, sigma, noise)
-                _, per = D.weighted_flow_loss(out["pred"], out["target"], weight)
-                add("loss", per.mean())
-                add(f"loss_{name}", per.mean())
-            if out_dir and self.s["enabled"]:
-                T = batch["target"].shape[1]
-                hw = tuple(batch["target"].shape[-2:])
-                lat = model.sample(batch, T, hw, steps=self.s["steps"], guidance=self.s["guidance"],
-                                   shift=self.s["shift"], noise=torch.randn(latents.shape, generator=gen))
-                video = model.decode(lat)[0]
-                numbers = picture_metrics(video, batch["target"][0], batch["conf"][0], batch["empty"][0],
-                                          batch["supervise"][0], chase, self.l["c_ref"])
-                for key, value in numbers.items():
-                    if key == "background":
-                        continue
-                    add(key if key.startswith("empty") else f"{key}_{name}", value)
-                panels = [batch["context"][0]] if "context" in batch else []
-                panels += [batch["target"][0], video]
-                frames = np.concatenate([p.permute(0, 2, 3, 1).cpu().numpy() for p in panels], axis=2)
-                folder = os.path.join(out_dir, name)
-                os.makedirs(folder, exist_ok=True)
-                cam = "chase" if chase else CAMS[int(batch["tgt_cam"][0])]
-                tag = f"{n:02d}_{cam}_{str(batch['log_id'][0])[:8]}_{int(batch['moment'][0]):04d}"
-                write_video(os.path.join(folder, tag + ".mp4"), frames)
-                write_sheet(os.path.join(folder, tag + ".jpg"), frames)
-        return {k: sums[k] / counts[k] for k in sorted(sums)}
+            check = self.condition_check(model, batch, latents, noise, weight)
+            if chase:
+                checks.append(check)
+            for s, row in check["right"].items():
+                if s <= 0.9:
+                    add("loss", row[0] / max(row[1], 1e-6))
+                    add(f"loss_{name}", row[0] / max(row[1], 1e-6))
+            if not (out_dir and self.s["enabled"]) or (n_sample is not None and n >= int(n_sample)):
+                continue
+            T = batch["target"].shape[1]
+            hw = tuple(batch["target"].shape[-2:])
+            settings = dict(steps=self.s["steps"], guidance=self.s["guidance"], shift=self.s["shift"])
+            start = torch.randn(latents.shape, generator=gen)
+            video = model.decode(model.sample(batch, T, hw, noise=start, **settings))[0]
+            target = batch["target"][0]
+            numbers = picture_metrics(video, target, batch["conf"][0], batch["empty"][0], batch["supervise"][0],
+                                      chase, self.l["c_ref"], batch["future"][0] if "future" in batch else None)
+            for key, value in numbers.items():
+                if key == "background":
+                    continue
+                add(key if key.startswith("empty") else f"{key}_{name}", value)
+            keep = to_pixels(batch["supervise"][0], T, hw) > 0.999
+            trusted = keep & (to_pixels(batch["conf"][0], T, hw) >= self.l["c_ref"])
+            panels = [batch["context"][0]] if "context" in batch else []
+            if chase:
+                add("psnr_vae_chase", psnr_where(model.decode(latents)[0], target, trusted))
+            if model.paste and chase:
+                add("psnr_input_chase", psnr_where(batch["paste"][0], target, trusted))
+                if "future" in batch:
+                    seen = trusted & (to_pixels(batch["future"][0], T, hw) < 0.001)
+                    add("psnr_input_seen_chase", psnr_where(batch["paste"][0], target, seen))
+                panels.append(batch["paste"][0])
+            panels += [target, video]
+            if (model.paste and chase and bool(batch["has_other"][0]) and n < int(self.s["swap_clips"])):
+                from ..data.stage2_dataset import PASTE_KEYS
+
+                swapped = model.decode(model.sample(self.other_batch(batch, PASTE_KEYS), T, hw, noise=start, **settings))[0]
+                add("swap_to_other", psnr_where(swapped, batch["other_target"][0], keep))
+                add("swap_to_own", psnr_where(swapped, target, keep))
+                panels += [batch["other_paste"][0], swapped]
+            frames = np.concatenate([p.permute(0, 2, 3, 1).cpu().numpy() for p in panels], axis=2)
+            folder = os.path.join(out_dir, name)
+            os.makedirs(folder, exist_ok=True)
+            cam = "chase" if chase else CAMS[int(batch["tgt_cam"][0])]
+            tag = f"{n:02d}_{cam}_{str(batch['log_id'][0])[:8]}_{int(batch['moment'][0]):04d}"
+            write_video(os.path.join(folder, tag + ".mp4"), frames)
+            write_sheet(os.path.join(folder, tag + ".jpg"), frames)
+        out = {k: sums[k] / counts[k] for k in sorted(sums)}
+        out.update(self.check_numbers(checks))
+        return out
 
 
 def load_trained_model(checkpoint: str, overrides: dict | None = None):

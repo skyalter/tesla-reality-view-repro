@@ -6,7 +6,10 @@
 # (front-center photo | target | sample) and samples_<camera>.json with the numbers; all of it is copied to
 # the NAS under <run>/final_samples/. With a --name other than the run's the folder is
 # final_samples_<name>, so that a second sampling with other settings does not replace the first.
-# Extra arguments are handed to scripts/sample_video.py (for example --steps 50, or --set sample.guidance=2).
+# A model with a pasted input: submit with --paste NAME (the targets job whose images are pasted; for a copy
+# run that is the chase targets). Only the chase camera is sampled then, on clips in which the vehicle moves,
+# and every clip gets a second sample with the pasted image of another place.
+# Extra arguments are handed to scripts/sample_video.py (for example --steps 50 or --clips 8).
 . "${RV_CODE:?submit through lighthouse/submit.sh}/lighthouse/jobs/_env.sh"
 
 RUN_DIR="$RV_RUNS/${RV_SAMPLE_RUN:?submit with --run NAME}"
@@ -25,6 +28,13 @@ FOLDER="final_samples"
 OUT="$RUN_DIR/$FOLDER"
 CLIPS="${RV_SAMPLE_CLIPS:-4}"
 CAMERAS="${RV_SAMPLE_CAMERAS:-chase ring_front_center ring_side_left}"
+PASTE_ARGS=()
+PASTE_SET=()
+if [ -n "${RV_PASTE_RUN:-}" ]; then
+  CAMERAS="chase"
+  PASTE_ARGS=(--swap --moving)
+  PASTE_SET=(data.paste_root="${RV_PASTE:-$RV_SCRATCH/targets/$RV_PASTE_RUN}")
+fi
 echo "checkpoint: $CHECKPOINT   output: $OUT   clips per split and camera: $CLIPS"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader || true
 
@@ -39,8 +49,8 @@ for split in train val; do
   for camera in $CAMERAS; do
     echo "+ $split $camera"
     python scripts/sample_video.py --checkpoint "$CHECKPOINT" --out "$OUT/$split/$camera" --split "$split" \
-      "${LOGS[@]}" --camera "$camera" --clips "$CLIPS" "$@" \
-      --set data.root="$RV_PROCESSED" data.chase_root="$CHASE" data.video_root="$VIDEO" \
+      "${LOGS[@]}" --camera "$camera" --clips "$CLIPS" "${PASTE_ARGS[@]}" "$@" \
+      --set data.root="$RV_PROCESSED" data.chase_root="$CHASE" data.video_root="$VIDEO" "${PASTE_SET[@]}" \
             model.weights_root="$RV_WEIGHTS" model.stage1.head_checkpoint="$HEAD_CHECKPOINT" || status=1
   done
 done
