@@ -34,7 +34,7 @@ AV2_RAW_ROOT=... RV_PROCESSED_ROOT=... python -m unittest discover -s tests
 | LiDAR depth | `lidar_depth.py` | Points are already compensated to the sweep start; per sweep: point → city (sweep-time pose) → ego at camera time → camera → K. `offset_ns` is never used to move points. Accumulated layer: static points of sweeps k0 − 5..k0 + 5 plus, inside dynamic boxes (grown by 0.3 m per side in length and width, 0.2 m per side in height), only points measured within 25 ms of the camera (sweeps k0 − 1..k0 + 1). Single layer: static points of k0 plus the same synchronised points. Nearest point per pixel, 0.5–250 m, ego-body pixels dropped, flags 1 = sweep k0, 2 = synchronised dynamic point, 4 = suspected see-through (> 1.2 × the 5×5 minimum). |
 | Boxes | `boxes.py` | Boxes to the city frame with their own sweep pose; speed from centres ~1 s apart; moving if > 0.5 m/s or unknown; person-like categories always dynamic. Interpolated to every camera image (centre linear, orientation slerp, ≤ 50 ms extrapolation) and stored; masks are drawn at read time (`draw_box_mask`: box grown by the same per-side margins and swept by velocity × 0.1 s, clipped at a near plane, its exact outline projected and filled, dilated 2 px; boxes partly outside the image or behind the camera are drawn). |
 | Checks | `checks.py` | Per log, into `CHECKS.json`: completeness (and byte sizes against `MANIFEST.tsv` if present), timestamps (every moment but the first and last complete), image cache, intrinsics, two-LiDAR agreement, coverage, motion, ego-mask points, depth files. `check_data.py` adds split-list overlap (data_lists/ and the root's splits/), `splits/val_fixed.tsv`, overlays, reading, reproducibility. |
-| Reader | `dataset.py` | `Stage1Dataset`: 14 images (7 cameras × {t, t − 10}), K, `ref_T_cam` (reference = front-center camera at t, always), `dt`, dense depth + flags, ego masks, optional single layer, box masks and sky scores. Switches: `input_offsets`, `front_center_mode` ("crop" rows 146..538; "split" two views rows 0..392 and 292..684; "letterbox" 297×392 padded to 518, padding marked in `ego_mask`). Asserts the root's train/dev/val lists are disjoint. |
+| Reader | `dataset.py` | `Stage1Dataset`: the 7 images of moment t (default `input_offsets=(0,)`; `(0, -10)` adds the 7 of t − 10 → 14), K, `ref_T_cam` (reference = front-center camera at t, always), `dt`, dense depth + flags, ego masks, optional single layer, box masks and sky scores. Switches: `input_offsets`, `front_center_mode` ("crop" rows 146..538; "split" two views rows 0..392 and 292..684; "letterbox" 297×392 padded to 518, padding marked in `ego_mask`). Asserts the root's train/dev/val lists are disjoint. |
 
 **Sky scores** are a second pass over the stored images (`scripts/sky_scores.py`, one GPU): the raw sky
 output of DA3METRIC-LARGE, times 100, as uint8 PNG at the stored size (0 on ground and buildings, around 100
@@ -81,7 +81,7 @@ and the reader keep the integer convention.
 
 ## Reader for the Gaussian head
 
-`head_dataset.py`: `Stage1HeadDataset` (a `Stage1Dataset`) adds one target moment t + k per sample, whose
+`head_dataset.py`: `Stage1HeadDataset` (a `Stage1Dataset`) adds target moments t + k to each sample, whose
 pictures the rendered Gaussians are compared with. Moments: `valid_stage2`, valid for `input_offsets`, and
 `disp_win_max_m >= min_displacement_m` (default 0.5 m; 0 keeps standing moments). Targets, in front-center
 frames:
@@ -90,21 +90,24 @@ frames:
   [−`max_target_frames`, `max_target_frames`] (default 20) that differ from every input offset by more than
   `min_gap_frames` (default 3) and whose moment is complete (27 candidates with the defaults). The pick is
   sha256(`"{seed}:{log_id}:{i}"`) modulo the number of candidates, so an index always gives the same sample.
+  With `targets_per_sample` = n > 1 the sample has n target moments, in ascending order: for 2, one before
+  and one after t where both sides have candidates; moments with fewer than n candidates are left out.
 - `target_offsets=[k1, k2, ...]` (evaluation): one sample per (moment, k) with t + k complete; k = 0 or an
   input offset repeats that input moment.
 
-`samples[idx]` stays (log index, moment); `sample_offsets[idx]` is k. A sample holds every key of
+`samples[idx]` stays (log index, moment); `sample_offsets[idx]` is the tuple of its k. A sample holds every key of
 `Stage1Dataset` (`box_mask` always, `sky` with `with_sky`, default on), plus:
 
 | Key | Type and shape | Meaning |
 |---|---|---|
 | `ref_T_ego` | float32 (4,4) | ego frame (rear axle, x forward, y left, z up) at the front-center timestamp of t → reference; the inverse of the front-center extrinsics |
-| `tgt_images`, `tgt_K`, `tgt_ref_T_cam`, `tgt_dt`, `tgt_cam_id`, `tgt_view`, `tgt_timestamp_ns` | as the inputs, first dimension M (7; 8 for "split") | the M views of t + k in `CAMS` order; same reference (front-center camera at t), `tgt_dt` relative to t |
-| `tgt_depth`, `tgt_depth_flag` | float32 / uint8 (M,392,518) | LiDAR depth of `depth_layer` |
-| `tgt_ego_mask` | bool (M,392,518) | ego body |
-| `tgt_box_mask` | uint8 (M,392,518) | boxes of the target moment: 1 moving, 2 person-like, 4 any box |
-| `tgt_sky` | float32 (M,392,518) | raw sky score (`with_sky`) |
-| `tgt_offset` | int64 () | k |
+| `tgt_images`, `tgt_K`, `tgt_ref_T_cam`, `tgt_dt`, `tgt_cam_id`, `tgt_view`, `tgt_timestamp_ns` | as the inputs, first dimension n·M (M = 7; 8 for "split") | the M views of each target moment t + k in `CAMS` order, moment after moment; same reference (front-center camera at t), `tgt_dt` relative to t |
+| `tgt_depth`, `tgt_depth_flag` | float32 / uint8 (n·M,392,518) | LiDAR depth of `depth_layer` |
+| `tgt_ego_mask` | bool (n·M,392,518) | ego body |
+| `tgt_box_mask` | uint8 (n·M,392,518) | boxes of the target moment: 1 moving, 2 person-like, 4 any box |
+| `tgt_sky` | float32 (n·M,392,518) | raw sky score (`with_sky`) |
+| `tgt_offset` | int64 (n,) | the k of each target moment |
+| `tgt_slot` | int64 (n·M,) | which target moment each target view belongs to |
 
 Every target key equals what `Stage1Dataset` returns for the same moment read as an input (same
 `front_center_mode`, same reference).

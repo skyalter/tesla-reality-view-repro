@@ -26,7 +26,7 @@ from torch.utils.checkpoint import checkpoint
 
 from ..render.gaussians import RAW_CHANNELS, assemble
 from .cameras import DEFAULT_POSE_SCALE
-from .stage1 import Stage1Model
+from .stage1 import Stage1Model, has_time_encoding
 
 
 class AppearanceBranch(nn.Module):
@@ -97,6 +97,9 @@ class Stage1HeadModel(nn.Module):
         exposure: build the exposure correction.
         head_checkpoint / head_chunk_size: recompute the head per chunk of views in the backward pass.
         scale_range, max_scale_rel: size limits of a Gaussian, see ``render.gaussians.assemble``.
+        time_encoding: whether the backbone has a time encoding. None takes it from ``backbone_checkpoint``
+            (a backbone trained on two moments per sample has one, a backbone trained on single moments has
+            none); without a checkpoint None means no time encoding.
     The backbone is always frozen and stays in evaluation mode.
     """
 
@@ -105,18 +108,26 @@ class Stage1HeadModel(nn.Module):
                  pose_scale: float = DEFAULT_POSE_SCALE, kappa: float = 1.0, train_depth_branch: bool = True,
                  exposure: bool = True, head_checkpoint: bool = False, head_chunk_size: Optional[int] = 8,
                  scale_range=(0.1, 8.0), max_scale_rel: float = 0.02, depth_min: float = 0.5,
-                 depth_max: float = 500.0):
+                 depth_max: float = 500.0, time_encoding: Optional[bool] = None):
         super().__init__()
+        state = torch.load(backbone_checkpoint, map_location="cpu", weights_only=False) if backbone_checkpoint else None
+        if state is not None:
+            trained = has_time_encoding(state["model"])
+            if time_encoding is not None and bool(time_encoding) != trained:
+                raise ValueError(f"the backbone checkpoint {'has' if trained else 'has no'} time encoding, "
+                                 f"time_encoding={time_encoding} was asked for")
+            time_encoding = trained
         self.stage1 = Stage1Model(model_name, weights, load_weights=load_weights, pose_scale=pose_scale,
                                   freeze="frozen", train_head=train_depth_branch, frozen_reference=False,
                                   head_checkpoint=head_checkpoint, head_chunk_size=head_chunk_size,
-                                  depth_min=depth_min, depth_max=depth_max)
+                                  depth_min=depth_min, depth_max=depth_max, time_encoding=bool(time_encoding))
         with torch.no_grad():
             self.stage1.log_kappa.fill_(float(torch.log(torch.tensor(float(kappa)))))
             self.stage1.log_kappa_init.copy_(self.stage1.log_kappa)
         self.backbone_checkpoint = None
-        if backbone_checkpoint:
-            self.backbone_checkpoint = self.load_backbone_checkpoint(backbone_checkpoint, pose_scale)
+        if state is not None:
+            self.backbone_checkpoint = self.load_backbone_checkpoint(backbone_checkpoint, pose_scale, state)
+        del state
         self.stage1.log_kappa.requires_grad_(False)
         self.appearance = AppearanceBranch(self.stage1.head.feature_dim)
         self.exposure = ExposureCorrection(2 * self.stage1.backbone.embed_dim) if exposure else None
@@ -126,9 +137,10 @@ class Stage1HeadModel(nn.Module):
         self.head_checkpoint = bool(head_checkpoint)
         self.head_chunk_size = head_chunk_size
 
-    def load_backbone_checkpoint(self, path: str, pose_scale: float) -> dict:
+    def load_backbone_checkpoint(self, path: str, pose_scale: float, state: Optional[dict] = None) -> dict:
         """Load backbone, depth head and depth factor from a checkpoint of the backbone training."""
-        state = torch.load(path, map_location="cpu", weights_only=False)
+        if state is None:
+            state = torch.load(path, map_location="cpu", weights_only=False)
         trained = (state.get("cfg") or {}).get("model") or {}
         if "pose_scale" in trained and abs(float(trained["pose_scale"]) - float(pose_scale)) > 1e-9:
             raise ValueError(f"the backbone was trained with pose_scale {trained['pose_scale']}, "
@@ -137,7 +149,9 @@ class Stage1HeadModel(nn.Module):
         missing, unexpected = self.stage1.load_state_dict(weights, strict=False)
         if missing or unexpected:
             raise RuntimeError(f"backbone checkpoint does not fit: missing {missing[:5]}, unexpected {unexpected[:5]}")
-        return {"path": str(path), "step": int(state.get("step", -1)), "code_version": state.get("code_version")}
+        offsets = ((state.get("cfg") or {}).get("data") or {}).get("input_offsets")
+        return {"path": str(path), "step": int(state.get("step", -1)), "code_version": state.get("code_version"),
+                "input_offsets": [int(o) for o in offsets] if offsets is not None else None}
 
     # ------------------------------------------------------------------------------------------------------
     def train(self, mode: bool = True):

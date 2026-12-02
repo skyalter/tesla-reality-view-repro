@@ -1,0 +1,8 @@
+# The Gaussian head on a backbone trained with two input moments per sample (t and t - 0.5 s; the set-up
+# until 2026-12-02, kept for comparison): model.backbone_checkpoint must be such a backbone
+# (configs/stage1_backbone_two_moments.yaml). Everything else as stage1_head.yaml.
+base: stage1_head.yaml
+
+data:
+  input_offsets: [0, -10]
+  targets_per_sample: 1

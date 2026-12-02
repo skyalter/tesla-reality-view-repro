@@ -112,7 +112,9 @@ DEFAULTS = {
         "clip_frames": 41,
         "size": [832, 480],
         "start_stride": 1,
-        "input_offsets": [0, -10],
+        "input_offsets": None,          # input moments per conditioning moment, as the stage-1 network was
+                                        # trained: None = read from its checkpoint ([0] = the moment alone,
+                                        # [0, -10] = with the moment 0.5 s earlier; [0] without a checkpoint)
         "front_center_mode": "crop",
         "retries": 3,
     },
@@ -240,8 +242,28 @@ class Stage2DiffusionTask:
         self.checkpoint_skip = ()
         self.stage1_info = None
         self.step = 0
+        self._input_offsets = tuple(int(o) for o in self.d["input_offsets"]) if self.d["input_offsets"] else None
 
     # ------------------------------------------------------------------ model
+    def input_offsets(self) -> tuple:
+        """The input moments of one conditioning moment: ``data.input_offsets``, or what the stage-1
+        checkpoint was trained with (a checkpoint that does not say: [0, -10] if its backbone has a time
+        encoding, else [0])."""
+        if self._input_offsets is None:
+            s = self.m["stage1"]
+            path = s["head_checkpoint"] or s["backbone_checkpoint"]
+            offsets = [0]
+            if path:
+                from ..models.stage1 import has_time_encoding
+
+                state = torch.load(path, map_location="cpu", weights_only=False)
+                offsets = ((state.get("cfg") or {}).get("data") or {}).get("input_offsets")
+                if offsets is None:
+                    offsets = [0, -10] if has_time_encoding(state["model"]) else [0]
+                del state
+            self._input_offsets = tuple(int(o) for o in offsets)
+        return self._input_offsets
+
     def build_stage1(self):
         from ..models.gs_head import Stage1HeadModel
 
@@ -249,7 +271,9 @@ class Stage2DiffusionTask:
         if s["head_checkpoint"]:
             from .stage1_head import load_trained_model
 
-            model, _ = load_trained_model(s["head_checkpoint"], self.m["weights_root"], self.d["root"])
+            model, head_task = load_trained_model(s["head_checkpoint"], self.m["weights_root"], self.d["root"])
+            if self._input_offsets is None:
+                self._input_offsets = tuple(int(o) for o in head_task.d["input_offsets"])
             self.stage1_info = {"head_checkpoint": str(s["head_checkpoint"])}
             return model.stage1
         weights = os.path.join(self.m["weights_root"], s["name"], "model.safetensors") if self.m["weights_root"] else None
@@ -312,7 +336,7 @@ class Stage2DiffusionTask:
                     start_stride=d["start_stride"], kinds=d["kinds"], alpha_min=self.l["alpha_min"],
                     empty_alpha=self.l["empty_alpha"], confidence=self.l["confidence"],
                     paste_root=d["paste_root"], min_travel_m=d["min_travel_m"], min_shift_m=d["min_shift_m"],
-                    input_offsets=tuple(d["input_offsets"]), front_center_mode=d["front_center_mode"])
+                    input_offsets=self.input_offsets(), front_center_mode=d["front_center_mode"])
         args.update(over)
         return Stage2Dataset(d["root"], split, logs, **args)
 

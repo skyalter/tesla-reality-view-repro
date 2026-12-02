@@ -176,6 +176,41 @@ class Model(unittest.TestCase):
             self.assertFalse(model.stage1.log_kappa.requires_grad)
             with self.assertRaises(ValueError):          # a backbone trained with another pose scale
                 Stage1HeadModel("da3-base", self.weights, backbone_checkpoint=path, pose_scale=10.0)
+            # the time encoding follows the checkpoint: this one (two input moments) has it
+            self.assertIsNotNone(model.stage1.backbone.time_enc)
+            with self.assertRaises(ValueError):
+                Stage1HeadModel("da3-base", self.weights, backbone_checkpoint=path, time_encoding=False)
+
+    def test_backbone_checkpoint_without_time_encoding(self):
+        """A backbone trained on one moment per sample has no time encoding; the head model follows."""
+        from realityview.models.stage1 import has_time_encoding
+
+        self.assertIsNone(self.model.stage1.backbone.time_enc)   # no checkpoint: none
+        trained = Stage1Model("da3-base", self.weights, frozen_reference=False, time_encoding=False)
+        self.assertIsNone(trained.backbone.time_enc)
+        self.assertFalse(has_time_encoding(trained.state_dict()))
+        self.assertTrue(has_time_encoding(Stage1Model("da3-base", load_weights=False,
+                                                      frozen_reference=False).state_dict()))
+        with torch.no_grad():
+            trained.log_kappa.fill_(math.log(0.9))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "last.pt")
+            torch.save({"model": trained.state_dict(), "step": 3,
+                        "cfg": {"model": {"pose_scale": 20.0}, "data": {"input_offsets": [0]}}}, path)
+            model = Stage1HeadModel("da3-base", self.weights, backbone_checkpoint=path)
+            self.assertIsNone(model.stage1.backbone.time_enc)
+            self.assertEqual(model.backbone_checkpoint["input_offsets"], [0])
+            self.assertAlmostEqual(float(model.stage1.log_kappa), math.log(0.9), places=6)
+            with self.assertRaises(ValueError):
+                Stage1HeadModel("da3-base", self.weights, backbone_checkpoint=path, time_encoding=True)
+        # without a time encoding the network is the one with an untrained (zero) time encoding
+        images, T, K, dt = self.inputs
+        with torch.no_grad():
+            a = trained.to(self.dev).eval()(images, T, K, dt)["depth"]
+            b = Stage1Model("da3-base", self.weights, frozen_reference=False).to(self.dev).eval()(
+                images, T, K, dt)["depth"]
+        inside = (b > 1.0) & (b < 400.0)   # away from the depth clamp; a has kappa = 0.9
+        self.assertTrue(torch.allclose(a[inside], b[inside] * 0.9, rtol=1e-4, atol=1e-4))
 
 
 if __name__ == "__main__":

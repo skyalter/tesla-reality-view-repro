@@ -10,7 +10,7 @@ from _models_common import need_cuda
 
 from realityview.render.camera import chase_camera, rotmat_to_quat
 from realityview.render.gaussians import FLAG_MOVER, Gaussians, unproject
-from realityview.render.targets import (ROAD_Z, cleanup_mask, count_observations, depth_jumps, ego_box_mask,
+from realityview.render.targets import (ROAD_Z, cleanup_mask, count_merged_observations, count_observations, depth_jumps, ego_box_mask,
                                         merge_moments, region_mask, transform_gaussians)
 
 H, W = 48, 64
@@ -123,6 +123,61 @@ class Observations(unittest.TestCase):
         T[1, :3, :3] = rot("y", 180).float()              # view 1 looks the other way
         g = gaussians_from_depth(depth[:1], K[:1], T[:1])
         self.assertEqual(float(count_observations(g, depth, K, T).sum()), 0.0)
+
+
+    def test_views_of_another_moment(self):
+        """own_views=False: every view is asked, after moving the Gaussians into the frame of those views."""
+        depth, K, T = plane_views([0.0])
+        g = gaussians_from_depth(depth, K, T)
+        # the same camera 2 m further along x, described in its own frame (reference = itself)
+        other_T_g = pose(torch.eye(3, dtype=torch.float64), [-2.0, 0.0, 0.0])
+        n = count_observations(g, depth, K, T, own_views=False, views_T_g=other_T_g).reshape(H, W)
+        u = torch.arange(W)
+        self.assertTrue(torch.equal(n, (u >= 10).float().expand(H, W)))
+        # without a transform the view is the Gaussians' own: all of them are confirmed
+        self.assertEqual(float(count_observations(g, depth, K, T, own_views=False).sum()), H * W)
+
+    def test_merged_moments(self):
+        """Three moments of one camera moving along x past a plane: every moment's Gaussians are counted in
+        the views of the other moments; a moment whose depth is wrong confirms nothing and is not confirmed."""
+        xs = (0.0, 2.0, 4.0)
+        moments = {}
+        for key, x in zip((10, 20, 30), xs):
+            depth, K, T = plane_views([0.0])
+            moments[key] = {"g": gaussians_from_depth(depth, K, T), "n_obs": torch.zeros(H * W),
+                            "depth": depth, "K": K, "ref_T_cam": T,
+                            "city_T_ref": pose(torch.eye(3, dtype=torch.float64), [x, 0.0, 0.0])}
+        cache = {}
+        n = count_merged_observations(moments, cache=cache)
+        u = torch.arange(W)
+        # a pixel u of the camera at x lands on pixel u - 5 (x' - x) of the camera at x'
+        want = {10: (u >= 10).float() + (u >= 20).float(),
+                20: (u >= 10).float() + (u <= W - 11).float(),
+                30: (u <= W - 11).float() + (u <= W - 21).float()}
+        for key in moments:
+            self.assertTrue(torch.equal(n[key].reshape(H, W), want[key].expand(H, W)), key)
+        self.assertEqual(set(cache), {(a, b) for a in moments for b in moments if a != b})
+        self.assertEqual(cache[(10, 20)].dtype, torch.uint8)
+        # the cache is used: a second call with poisoned depths gives the same counts
+        poisoned = {k: {**m, "depth": m["depth"] * 3} for k, m in moments.items()}
+        again = count_merged_observations(poisoned, cache=cache)
+        for key in moments:
+            self.assertTrue(torch.equal(again[key], n[key]))
+        # the counts of the own moment are added
+        moments[20]["n_obs"] = torch.ones(H * W)
+        self.assertTrue(torch.equal(count_merged_observations(moments, cache=cache)[20], n[20] + 1))
+        moments[20]["n_obs"] = torch.zeros(H * W)
+        # a wrong depth at moment 30: its views confirm nobody, its Gaussians (made from the wrong depth) are
+        # not where the others see the plane
+        bad_depth = moments[30]["depth"] * 1.3
+        _, K, T = plane_views([0.0])
+        moments[30] = {**moments[30], "depth": bad_depth, "g": gaussians_from_depth(bad_depth, K, T)}
+        n_bad = count_merged_observations(moments)
+        self.assertTrue(torch.equal(n_bad[10].reshape(H, W), (u >= 10).float().expand(H, W)))
+        self.assertEqual(float(n_bad[30].sum()), 0.0)
+        # one moment alone: only its own counts
+        alone = count_merged_observations({10: moments[10]})
+        self.assertEqual(float(alone[10].sum()), 0.0)
 
 
 class Merge(unittest.TestCase):

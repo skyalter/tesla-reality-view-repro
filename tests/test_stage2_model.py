@@ -367,6 +367,15 @@ class TestStage2Model(unittest.TestCase):
         self.assertFalse(bool((calls[0] == 77).all(dim=(0, 2, 3, 4)).any()))
         self.assertTrue(torch.isfinite(out["pred"]).all())
 
+    def test_seven_views_per_moment(self):
+        """One input moment per conditioning moment (the stage-1 set-up since 2026-12-02): 7 views, slot 0."""
+        model = tiny_model()
+        batch = batch_of(N=7, drop_cam=3)
+        self.assertEqual(int(batch["slot"].max()), 0)
+        out = model(batch, torch.tensor([0.5, 0.5]))
+        self.assertEqual([c.shape[1] for c in model.stage1.calls[:2]], [6, 7])
+        self.assertTrue(torch.isfinite(out["pred"]).all())
+
     def test_sampling_shapes(self):
         model = tiny_model().eval()
         batch = batch_of(B=1)

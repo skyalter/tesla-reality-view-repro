@@ -1,11 +1,16 @@
 """Stage 1, first part: train the backbone on depth alone (no rendering).
 
     model   DA3 backbone + DA3 depth head, metric depth z = pose_scale * kappa * exp(l)
-    data    one moment of one log: 7 cameras x the input moments, LiDAR depth, sky scores, ego mask
+    data    one moment of one log: its 7 cameras (``data.input_offsets: [0]``), LiDAR depth, sky scores, ego mask
     loss    LiDAR depth + sky pushed far away + stay close to the frozen original network where there is no LiDAR
 
 Everything that is still open in the design is a configuration value; the defaults below are the
 recommended ones. A configuration file only has to name what it changes.
+
+Since 2026-12-02 a sample is one moment: the backbone sees the 7 cameras of that moment and nothing earlier,
+so its cross-view layers mix the cameras of one moment only, and the time encoding (which told two moments
+apart) is not built. The earlier set-up, 7 cameras at t and at t - 0.5 s with the time encoding, is
+``data.input_offsets: [0, -10]`` with ``model.time_encoding: true`` (configs/stage1_backbone_two_moments.yaml).
 """
 from __future__ import annotations
 
@@ -32,6 +37,8 @@ DEFAULTS = {
         "freeze": "default",        # default: cross-view layers (LARGE 8-23), camera encoder, time encoding
                                     # late: the last quarter of the layers (LARGE 18-23); frozen: nothing
         "train_head": True,
+        "time_encoding": None,      # the time encoding of the camera tokens: None = only when a sample holds
+                                    # more than one moment (data.input_offsets); true / false force it
         "reference": True,          # keep a frozen copy of the original network (anchor loss, comparison)
         "grad_checkpoint": False,   # trade time for memory in the backbone / in the head
         "head_checkpoint": False,
@@ -48,7 +55,8 @@ DEFAULTS = {
         "eval_logs": "data_lists/av2_val_dev10.txt",
         "eval_first": None,
         "eval_per_log": 8,          # fixed moments per log, spread over the log
-        "input_offsets": [0, -10],  # input moments in front-center frames relative to t (20 Hz): t and t - 0.5 s
+        "input_offsets": [0],       # input moments in front-center frames relative to t (20 Hz): t alone;
+                                    # [0, -10] = t and t - 0.5 s (the set-up until 2026-12-02)
         "front_center_mode": "crop",    # crop | split | letterbox
         "depth_layer": "acc",       # LiDAR layer used for training: acc (11 sweeps) | single
         "sky": True,                # read sky scores (they must have been computed)
@@ -109,6 +117,11 @@ def fixed_moments(dataset, per_log: int) -> list:
     return chosen
 
 
+def uses_time_encoding(setting, input_offsets) -> bool:
+    """The ``model.time_encoding`` setting resolved: None means "only when a sample holds several moments"."""
+    return len(tuple(input_offsets)) > 1 if setting is None else bool(setting)
+
+
 class Stage1BackboneTask:
     checkpoint_skip = ("reference.",)       # the frozen copy is rebuilt from the pretrained weights
 
@@ -122,6 +135,7 @@ class Stage1BackboneTask:
                 raise ValueError(f"{'model' if section is self.m else 'data'}.{key} is not set")
         if self.l["anchor"]["weight"] > 0 and not self.m["reference"]:
             raise ValueError("loss.anchor.weight > 0 needs model.reference: true")
+        self.time_encoding = uses_time_encoding(self.m["time_encoding"], self.d["input_offsets"])
 
     # ------------------------------------------------------------------ model
     def build_model(self):
@@ -131,7 +145,8 @@ class Stage1BackboneTask:
         weights = os.path.join(m["weights_root"], m["name"], "model.safetensors")
         model = Stage1Model(m["name"], weights, pose_scale=m["pose_scale"], freeze=m["freeze"],
                             train_head=m["train_head"], frozen_reference=m["reference"],
-                            grad_checkpoint=m["grad_checkpoint"], head_checkpoint=m["head_checkpoint"])
+                            grad_checkpoint=m["grad_checkpoint"], head_checkpoint=m["head_checkpoint"],
+                            time_encoding=self.time_encoding)
         with torch.no_grad():
             model.log_kappa.fill_(math.log(m["kappa"]))
             model.log_kappa_init.fill_(math.log(m["kappa"]))

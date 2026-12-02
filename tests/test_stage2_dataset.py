@@ -61,7 +61,7 @@ class Stage2DatasetRealData(unittest.TestCase):
 
     def test_shapes(self):
         s = self.sample(-1)
-        M, N = 3, 2 * len(CAMS)                   # 17 frames = 5 latent frames, one moment per 2 latent frames
+        M, N = 3, len(CAMS)                       # 17 frames = 5 latent frames, one moment per 2 latent frames
         F = (FRAMES - 1) // 4 + 1
         self.assertEqual(tuple(s["images"].shape[:3]), (M, N, 3))
         self.assertEqual(tuple(s["target"].shape), (FRAMES, 3, SIZE[1], SIZE[0]))
@@ -76,6 +76,24 @@ class Stage2DatasetRealData(unittest.TestCase):
         for key, value in s.items():
             if hasattr(value, "dtype") and value.dtype.is_floating_point:
                 self.assertTrue(bool(value.isfinite().all()), key)
+
+    def test_two_input_moments_per_conditioning_moment(self):
+        """The set-up until 2026-12-02: each conditioning moment with the 7 cameras 0.5 s earlier as well.
+        Its first 7 views are the views of the default reader."""
+        from realityview.data.stage2_dataset import Stage2Dataset
+
+        ds = Stage2Dataset(_util.processed_root(), self.split, [self.log_id], chase_root=self.chase_root,
+                           video_root=self.video_root, clip_frames=FRAMES, cond_every_frames=8, size=SIZE,
+                           input_offsets=(0, -10))
+        self.assertEqual(ds.starts, self.ds.starts)
+        two = ds[self.start * self.n_var + ds.variants.index(-1)]
+        one = self.sample(-1)
+        n = len(CAMS)
+        self.assertEqual(tuple(two["images"].shape[:2]), (3, 2 * n))
+        self.assertEqual(two["slot"][0].tolist(), [0] * n + [1] * n)
+        self.assertEqual(one["slot"][0].tolist(), [0] * n)
+        for key in ("images", "K", "ref_T_cam", "clip_T_cam", "cam_id"):
+            self.assertTrue(bool((two[key][:, :n] == one[key]).all()), key)
 
     def test_chase_target(self):
         from realityview.data.stage2_dataset import fit_image, fit_intrinsics

@@ -1,17 +1,28 @@
 """Stage 1, second part: train the Gaussian head on the frozen backbone.
 
     model   frozen backbone + depth head (keeps training) + appearance branch + exposure correction
-    data    one moment t of one log (7 cameras x the input moments) and the 7 photos of one other moment s
-    step    one Gaussian per input pixel -> render the 7 cameras at t and the 7 cameras at s -> compare
+    data    one moment t of one log (its 7 cameras) and the 7 photos of each of two other moments s,
+            one before t and one after it
+    step    one Gaussian per input pixel -> render the 7 cameras at t and at every s -> compare
 
-Which pixels produce a Gaussian: everything outside the ego body; in the views of the earlier input moments
-also not the pixels on moving objects and persons (they would be drawn where they no longer are).
+Since 2026-12-02 the model sees one moment per sample (``data.input_offsets: [0]``): the Gaussians of a sample
+are those of one moment, and several moments are combined afterwards by moving their Gaussians with the ego
+poses (``realityview/render/targets.py``). What a sample is compared with follows from that:
+    cameras at t    everywhere outside the ego body. This only asks a Gaussian to look right from its own
+                    pixel (and from the neighbouring camera where two overlap).
+    cameras at s    the views nothing in the sample was taken from: they decide sizes, opacities and
+                    whether the depth holds from elsewhere. Two of them per step (``data.targets_per_sample``),
+                    because with a single input moment they are the only such views (before, the cameras at
+                    t were also new views for the Gaussians of t - 0.5 s). Compared outside the ego body,
+                    outside the boxes of moving objects and persons at s, not where Gaussians of objects
+                    that moved since t are drawn, and only where the inputs have seen the scene (coverage).
+Moments in which the car stands are not trained on (``data.min_displacement_m``): every other moment then
+shows what t shows, so there is no new view to learn from.
 
-Where a render is compared with its photo:
-    cameras at t    everywhere outside the ego body
-    cameras at s    outside the ego body, outside the boxes of moving objects and persons at s, not where
-                    Gaussians of objects that moved since t are drawn, and only where the inputs have seen
-                    the scene at all (coverage)
+Which pixels produce a Gaussian: everything outside the ego body. No annotation is needed for that; the
+boxes of moving objects only flag Gaussians (to mask the comparison at s, and to drop them when moments are
+merged). With earlier input moments (``data.input_offsets: [0, -10]``, the set-up until 2026-12-02) the
+pixels on moving objects and persons in the earlier views produce no Gaussian.
 
 Losses: per-pixel depth against LiDAR and sky pushed far away (on the input views, as in the backbone
 training); photo mean squared error after exposure correction; LPIPS, faded in; rendered depth against LiDAR.
@@ -45,6 +56,7 @@ DEFAULTS = {
         "lr_appearance": 2.0e-4,
         "lr_exposure": 2.0e-4,
         "exposure_delay_steps": 1000,   # the exposure correction stays at the identity this long
+        "time_encoding": None,          # None = as the backbone checkpoint (none without a checkpoint)
     },
     "data": {
         "root": None,                   # processed root (.../av2_v1)
@@ -56,7 +68,8 @@ DEFAULTS = {
         "eval_first": None,
         "eval_per_log": 4,              # fixed moments per log
         "eval_offsets": [0, 10, 20],    # targets of an evaluation moment: t itself, t + 0.5 s, t + 1 s
-        "input_offsets": [0, -10],      # must contain 0
+        "input_offsets": [0],           # must contain 0; [0, -10] = t and t - 0.5 s (until 2026-12-02)
+        "targets_per_sample": 2,        # other moments a training sample is rendered into and compared with
         "front_center_mode": "crop",
         "depth_layer": "acc",
         "sky": True,
@@ -95,7 +108,13 @@ def load_trained_model(checkpoint: str, weights_root: str | None = None, data_ro
     """
     state = torch.load(checkpoint, map_location="cpu", weights_only=False)
     cfg = dict(state["cfg"])
-    cfg["model"] = {**(cfg.get("model") or {}), "backbone_checkpoint": None}
+    from ..models.stage1 import has_time_encoding
+
+    timed = has_time_encoding(state["model"])
+    cfg["model"] = {**(cfg.get("model") or {}), "backbone_checkpoint": None, "time_encoding": timed}
+    if "input_offsets" not in (cfg.get("data") or {}):
+        # a run that did not name its input moments used the default of its time
+        cfg["data"] = {**(cfg.get("data") or {}), "input_offsets": [0, -10] if timed else [0]}
     if weights_root:
         cfg["model"]["weights_root"] = weights_root
     if data_root:
@@ -145,8 +164,12 @@ class Stage1HeadTask:
                                 pose_scale=m["pose_scale"], kappa=m["kappa"],
                                 train_depth_branch=m["train_depth_branch"], exposure=m["exposure"],
                                 head_checkpoint=m["head_checkpoint"], scale_range=m["scale_range"],
-                                max_scale_rel=m["max_scale_rel"])
+                                max_scale_rel=m["max_scale_rel"], time_encoding=m["time_encoding"])
         self.backbone_info = model.backbone_checkpoint
+        trained = (self.backbone_info or {}).get("input_offsets")
+        if trained is not None and sorted(trained) != sorted(int(o) for o in self.d["input_offsets"]):
+            print(f"WARNING: the backbone was trained with input moments {trained}, this run uses "
+                  f"{list(self.d['input_offsets'])}", flush=True)
         return model
 
     def on_device(self, device) -> None:
@@ -172,6 +195,7 @@ class Stage1HeadTask:
                                  front_center_mode=d["front_center_mode"], depth_layer=d["depth_layer"],
                                  with_sky=d["sky"],
                                  target_offsets=list(d["eval_offsets"]) if evaluation else "random",
+                                 targets_per_sample=1 if evaluation else int(d["targets_per_sample"]),
                                  min_displacement_m=0.0 if evaluation else d["min_displacement_m"],
                                  max_target_frames=d["max_target_frames"], min_gap_frames=d["min_gap_frames"],
                                  seed=self.seed)
@@ -235,25 +259,27 @@ class Stage1HeadTask:
         return keep, moving & keep
 
     def targets(self, batch, b: int, with_t: bool = True) -> dict:
-        """The cameras sample b is rendered into: the M cameras at t (``with_t``) and the M cameras at s."""
+        """The cameras sample b is rendered into: the M cameras at t (``with_t``) and the M cameras of
+        every other moment s of the sample (target-major)."""
         sel = batch["slot"][b] == self.t_slot
         at_s = {"images": batch["tgt_images"][b], "K": batch["tgt_K"][b], "ref_T_cam": batch["tgt_ref_T_cam"][b],
                 "ego": batch["tgt_ego_mask"][b], "box": batch["tgt_box_mask"][b], "depth": batch["tgt_depth"][b],
                 "flag": batch["tgt_depth_flag"][b], "cam_id": batch["tgt_cam_id"][b]}
-        M = at_s["images"].shape[0]
-        novel = torch.ones(M, dtype=torch.bool, device=sel.device)
-        if int(batch["tgt_offset"][b]) == 0:        # the target moment is t itself: nothing has moved
-            novel = ~novel
+        M = int(sel.sum())
+        n = at_s["images"].shape[0] // M
+        # a target moment that is t itself is not a new view: nothing has moved
+        novel = (batch["tgt_offset"][b].reshape(-1) != 0)[batch["tgt_slot"][b]]
+        index = torch.arange(M, device=sel.device)
         if not with_t:
-            return {**at_s, "novel": novel, "exposure_index": torch.arange(M, device=sel.device)}
+            return {**at_s, "novel": novel, "exposure_index": index.repeat(n)}
         at_t = {"images": batch["images"][b][sel], "K": batch["K"][b][sel], "ref_T_cam": batch["ref_T_cam"][b][sel],
                 "ego": batch["ego_mask"][b][sel], "box": batch["box_mask"][b][sel], "depth": batch["depth"][b][sel],
                 "flag": batch["depth_flag"][b][sel], "cam_id": batch["cam_id"][b][sel]}
-        if not torch.equal(at_t["cam_id"], at_s["cam_id"]):
+        if not torch.equal(at_t["cam_id"].repeat(n), at_s["cam_id"]):
             raise RuntimeError("the cameras at t and at s are not in the same order")
         out = {k: torch.cat([at_t[k], at_s[k]]) for k in at_t}
-        out["novel"] = torch.cat([torch.zeros_like(novel), novel])
-        out["exposure_index"] = torch.arange(M, device=sel.device).repeat(2)
+        out["novel"] = torch.cat([torch.zeros(M, dtype=torch.bool, device=sel.device), novel])
+        out["exposure_index"] = index.repeat(n + 1)
         return out
 
     def render_targets(self, out: dict, batch: dict, b: int, tgt: dict) -> dict:
@@ -392,7 +418,7 @@ class Stage1HeadTask:
                 rel = (out["depth"] - batch["depth"]).abs() / batch["depth"].clamp(min=1e-3)
                 add("absrel_pixel", rel[lidar].mean())
             for b in range(out["depth"].shape[0]):
-                name = offset_name(int(batch["tgt_offset"][b]))
+                name = offset_name(int(batch["tgt_offset"][b].reshape(-1)[0]))
                 tgt = self.targets(batch, b, with_t=False)
                 res = self.render_targets(out, batch, b, tgt)
                 compare = res["compare"]

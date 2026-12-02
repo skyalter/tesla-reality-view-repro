@@ -43,7 +43,7 @@ class TestSkyInReader(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             build_fake_root(root)
             write_sky(root)
-            sample = Stage1Dataset(root, "val", ["fake"], with_sky=True, require_checks=False)[0]
+            sample = Stage1Dataset(root, "val", ["fake"], input_offsets=(0, -10), with_sky=True, require_checks=False)[0]
             sky = sample["sky"]
             self.assertEqual((tuple(sky.shape), sky.dtype), ((14, 392, 518), torch.float32))
             landscape = sky[1]
@@ -58,12 +58,12 @@ class TestSkyInReader(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             build_fake_root(root)
             write_sky(root)
-            split = Stage1Dataset(root, "val", ["fake"], with_sky=True, require_checks=False, front_center_mode="split")[0]
+            split = Stage1Dataset(root, "val", ["fake"], input_offsets=(0, -10), with_sky=True, require_checks=False, front_center_mode="split")[0]
             self.assertEqual(tuple(split["sky"].shape), (16, 392, 518))
             top = split["sky"][0]                       # rows 0..392 of the stored picture
             self.assertTrue(torch.allclose(top[:50], torch.tensor(1.2)))
             self.assertEqual(float(split["sky"][1].abs().max()), 0.0)   # rows 292..684
-            letterbox = Stage1Dataset(root, "val", ["fake"], with_sky=True, require_checks=False,
+            letterbox = Stage1Dataset(root, "val", ["fake"], input_offsets=(0, -10), with_sky=True, require_checks=False,
                                       front_center_mode="letterbox")[0]
             view = letterbox["sky"][0]
             padded = letterbox["ego_mask"][0][0]        # the padded columns are marked in the ego mask
@@ -75,7 +75,7 @@ class TestSkyInReader(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             build_fake_root(root)
             write_sky(root, done=False)
-            ds = Stage1Dataset(root, "val", ["fake"], with_sky=True, require_checks=False)
+            ds = Stage1Dataset(root, "val", ["fake"], input_offsets=(0, -10), with_sky=True, require_checks=False)
             self.assertEqual(len(ds), 0)
             self.assertIn("sky", ds.skipped["fake"])
             self.assertEqual(len(Stage1Dataset(root, "val", ["fake"], require_checks=False).n_moments), 1)
@@ -173,7 +173,7 @@ class TestTaskHelpers(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             build_fake_root(root)
             write_sky(root)
-            ds = Stage1Dataset(root, "val", ["fake"], with_sky=True, require_checks=False)
+            ds = Stage1Dataset(root, "val", ["fake"], input_offsets=(0, -10), with_sky=True, require_checks=False)
             batch = torch.utils.data.default_collate([ds[0]])
             self.assertAlmostEqual(float(batch["displacement_m"][0]), 8.0, places=5)
             task = Stage1BackboneTask({"model": {"weights_root": "unused"}, "data": {"root": root},

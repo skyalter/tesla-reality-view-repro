@@ -28,6 +28,11 @@ from .da3.build import component, frozen_copy, load_strict, read_weights, weight
 from .depth_head import DepthHead
 
 
+def has_time_encoding(state_dict) -> bool:
+    """Whether the weights of a stage-1 network (a backbone run or a head run) hold a time encoding."""
+    return any(".time_enc." in f".{k}" for k in state_dict)
+
+
 class FrozenReference(nn.Module):
     """Frozen copies of the parts of ``Stage1Model`` that training can change, taken at construction."""
 
@@ -75,6 +80,8 @@ class Stage1Model(nn.Module):
         grad_checkpoint: checkpoint each backbone block; head_checkpoint / head_chunk_size: same for the head
             (per chunk of views).
         depth_min, depth_max: clamp of z in metres.
+        time_encoding: build the backbone's time encoding (needed when the views of a sample come from more
+            than one moment; with one moment per sample it has nothing to tell apart and is left out).
     """
 
     def __init__(self, model_name: str = "da3-large-1.1", weights: Optional[str] = None, *,
@@ -82,11 +89,12 @@ class Stage1Model(nn.Module):
                  train_head: bool = True, frozen_reference: bool = True, grad_checkpoint: bool = False,
                  head_checkpoint: bool = False, head_chunk_size: Optional[int] = 8,
                  amp_dtype: Optional[torch.dtype] = torch.bfloat16, depth_min: float = 0.5,
-                 depth_max: float = 500.0):
+                 depth_max: float = 500.0, time_encoding: bool = True):
         super().__init__()
         sd = read_weights(weights or weights_path(model_name))[0] if load_weights else None
         self.backbone = DA3Backbone(model_name, state_dict=sd, load_weights=load_weights, pose_scale=pose_scale,
-                                    freeze=freeze, grad_checkpoint=grad_checkpoint, amp_dtype=amp_dtype)
+                                    freeze=freeze, grad_checkpoint=grad_checkpoint, amp_dtype=amp_dtype,
+                                    time_encoding=time_encoding)
         self.head = DepthHead.from_model_name(model_name)
         if load_weights:
             load_strict(self.head, component(sd, "head", drop=("_aux",)))

@@ -1,13 +1,21 @@
 #!/usr/bin/env python3
 """Render the chase-camera targets of stage 2 from a trained Gaussian head.
 
-For every moment t of a log the model runs once (inputs: the 7 cameras at t and at the earlier input moments)
-and gives Gaussians in the reference frame of t plus, per Gaussian, the number of other input views that
-confirm its depth (``count_observations``). The target of moment t merges the Gaussians of the moments
-t + c for c in ``--context`` (frames, 20 Hz; static Gaussians from all of them, moving objects from t only),
-moved into the reference frame of t, and renders them from a camera ``--back`` metres behind and ``--up``
+For every moment of a log the model runs once on the 7 cameras of that moment and gives the Gaussians of that
+moment in its own reference frame. The target of moment t merges the Gaussians of the moments t + c for c in
+``--context`` (frames, 20 Hz; static Gaussians from all of them, moving objects from t only), moved into the
+reference frame of t with the ego poses, and renders them from a camera ``--back`` metres behind and ``--up``
 metres above the rear axle, pitched down by ``--pitch`` degrees (default: 15 m, 9 m, 18 degrees, 80 degrees
-horizontal field of view).
+horizontal field of view). Which moments are merged is all there is to "history": the default is every 0.5 s
+within 2 s before and after t; ``--context -40 -30 -20 -10 0`` uses the present and the past only.
+
+Per Gaussian the script also counts the views that confirm its depth (the visibility part of the
+confidence, ``--observations``): with a single-moment model, the other cameras of its own moment and all
+cameras of the other merged moments (``count_merged_observations``).
+
+A head trained with two input moments per sample (t and t - 0.5 s, the set-up until 2026-12-02) still works:
+every sample then already holds the Gaussians of two moments, the default context is -40 -20 0 20 40 and
+the confirming views are the other views of the Gaussian's own sample, as before.
 
     python scripts/render_targets.py --checkpoint <head run>/last.pt --weights-root <weights dir> \\
         --data-root <processed root> --split train --logs data_lists/av2_train_stage1.txt --first 2 --out <dir>
@@ -100,8 +108,14 @@ def parse_args(argv=None):
                         "by --ego-mask-grow pixels (default), 'box' = the projected box around the vehicle "
                         "(default with --ego-model none)")
     p.add_argument("--ego-mask-grow", type=int, default=4)
-    p.add_argument("--context", type=int, nargs="+", default=(-40, -20, 0, 20, 40),
-                   help="moments merged into one target, front-center frames relative to t (20 Hz)")
+    p.add_argument("--context", type=int, nargs="+", default=None,
+                   help="moments merged into one target, front-center frames relative to t (20 Hz). Default: "
+                        "-40 -30 ... 30 40 for a single-moment model, -40 -20 0 20 40 for a model with two "
+                        "input moments per sample")
+    p.add_argument("--observations", default="auto", choices=("auto", "merged", "sample"),
+                   help="which views can confirm the depth of a Gaussian: 'merged' = the other cameras of its "
+                        "moment and the cameras of the other merged moments; 'sample' = the other input views "
+                        "of its own sample. auto: merged for a single-moment model, sample otherwise")
     p.add_argument("--stride", type=int, default=1, help="render every n-th moment")
     p.add_argument("--max-moments", type=int, default=None, help="debugging: only the first n targets per log "
                                                                    "(the log is then not marked DONE)")
@@ -136,7 +150,7 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if not args.untrained and not args.checkpoint:
         p.error("--checkpoint is required (or --untrained for debugging)")
-    if 0 not in args.context:
+    if args.context is not None and 0 not in args.context:
         p.error("--context must contain 0")
     if args.ego_model in EGO_MODELS and not EGO_MODELS[args.ego_model]["file"].is_file():
         print(f"ego model {args.ego_model}: {EGO_MODELS[args.ego_model]['file']} is missing, using 'sedan'",
@@ -178,6 +192,19 @@ def build_dataset(task, args, logs):
                              with_sky=args.drop_sky is not None, target_offsets=[0], min_displacement_m=0.0, seed=task.seed)
 
 
+CONTEXT_SINGLE = (-40, -30, -20, -10, 0, 10, 20, 30, 40)
+CONTEXT_TWO_MOMENTS = (-40, -20, 0, 20, 40)
+
+
+def resolve_merging(task, args) -> None:
+    """Fill in the defaults that depend on how many moments one sample of the model holds."""
+    single = len(tuple(task.d["input_offsets"])) == 1
+    if args.context is None:
+        args.context = CONTEXT_SINGLE if single else CONTEXT_TWO_MOMENTS
+    if args.observations == "auto":
+        args.observations = "merged" if single else "sample"
+
+
 # ------------------------------------------------------------------------------------------------ moments
 @torch.no_grad()
 def moment_scene(model, task, batch, args) -> dict:
@@ -197,9 +224,13 @@ def moment_scene(model, task, batch, args) -> dict:
         g = g.__class__(**{k: v[ok] for k, v in g.__dict__.items()})
         n_obs = n_obs[ok]
     fc = (batch["slot"][0] == task.t_slot) & (batch["cam_id"][0] == 0)
-    return {"g": g.__class__(**{k: v.cpu() for k, v in g.__dict__.items()}), "n_obs": n_obs.cpu(),
-            "city_T_ref": batch["city_T_ref"][0].double().cpu(), "ref_T_ego": batch["ref_T_ego"][0].float().cpu(),
-            "timestamp_ns": int(batch["timestamp_ns"][0][fc][0]), "background": out["background"].detach().cpu()}
+    scene = {"g": g.__class__(**{k: v.cpu() for k, v in g.__dict__.items()}), "n_obs": n_obs.cpu(),
+             "city_T_ref": batch["city_T_ref"][0].double().cpu(), "ref_T_ego": batch["ref_T_ego"][0].float().cpu(),
+             "timestamp_ns": int(batch["timestamp_ns"][0][fc][0]), "background": out["background"].detach().cpu()}
+    if getattr(args, "observations", "sample") == "merged":     # the views other moments are checked against
+        scene.update(depth=out["depth"][0].float().cpu(), K=batch["K"][0].float().cpu(),
+                     ref_T_cam=batch["ref_T_cam"][0].float().cpu())
+    return scene
 
 
 def scenes(model, task, ds, log_index, targets, args):
@@ -225,27 +256,44 @@ def scenes(model, task, ds, log_index, targets, args):
         low = min(low, min(need[t]))
         earliest[t] = low
     cache = {}
+    pairs = cache_pairs(cache)
     for m, batch in zip(order, loader):
         cache[m] = moment_scene(model, task, to_device(batch, args.device), args)
         while pending and max(need[pending[0]]) <= m:
             t = pending.pop(0)
             yield t, need[t], cache
             low = earliest[pending[0]] if pending else math.inf
-            for k in [k for k in cache if k < low]:
+            for k in [k for k in cache if isinstance(k, int) and k < low]:
                 del cache[k]
+            for pair in [pair for pair in pairs if min(pair) < low]:
+                del pairs[pair]
+
+
+PAIRS = "observation pairs"
+
+
+def cache_pairs(cache) -> dict:
+    """The part of the moment cache that holds the observation counts of pairs of moments
+    (``count_merged_observations``); it lives in the cache so that it is dropped with it."""
+    return cache.setdefault(PAIRS, {})
 
 
 def merged(t, context, cache, device, args=None):
     """The Gaussians of the context moments in the reference frame of t (float64 transforms); with ``args``,
     only those inside the region --max-forward / --max-side around the ego vehicle at t."""
-    from realityview.render.targets import merge_moments, region_mask
+    from realityview.render.targets import count_merged_observations, merge_moments, region_mask
 
     ref_T_city = torch.linalg.inv(cache[t]["city_T_ref"])
+    counts = None
+    if args is not None and getattr(args, "observations", "sample") == "merged":
+        counts = count_merged_observations({j: cache[j] for j in context}, args.tolerance, cache_pairs(cache),
+                                           device)
     parts = []
     for j in context:
         c = cache[j]
         g = c["g"].__class__(**{k: v.to(device) for k, v in c["g"].__dict__.items()})
-        parts.append((g, c["n_obs"].to(device), None if j == t else ref_T_city @ c["city_T_ref"], j == t))
+        n_obs = c["n_obs"].to(device) if counts is None else counts[j]
+        parts.append((g, n_obs, None if j == t else ref_T_city @ c["city_T_ref"], j == t))
     g, n_obs, current = merge_moments(parts)
     if args is not None and (args.max_forward is not None or args.max_side is not None):
         ok = region_mask(g, cache[t]["ref_T_ego"].to(device), args.max_forward, args.max_side)
@@ -331,6 +379,7 @@ def render_log(model, task, ds, log_index, args, info):
                       "ego_box": EGO_BOX, "ego_mask": args.ego_mask, "ego_mask_grow_px": args.ego_mask_grow,
                       "ego_model": args.ego_model if args.ego_model in ("sedan", "none", *EGO_MODELS)
                       else os.path.basename(args.ego_model), "context_frames": list(args.context), "stride": args.stride,
+                      "input_offsets": [int(o) for o in task.d["input_offsets"]], "observations": args.observations,
                       "tolerance": args.tolerance, "mode": args.mode, "near_m": args.near,
                       "cleanup": {"drop_sky": args.drop_sky, "drop_depth_jump": args.drop_depth_jump,
                                   "drop_oversized": args.drop_oversized, "max_height_m": args.max_height,
@@ -443,6 +492,9 @@ def main(argv=None) -> int:
         logs = logs[index::count]
     torch.backends.cuda.matmul.allow_tf32 = False
     model, task, info = build_model(args)
+    resolve_merging(task, args)
+    print(f"input moments per sample {list(task.d['input_offsets'])}, merged moments {list(args.context)}, "
+          f"observations: {args.observations}", flush=True)
     if args.preview:
         logs = logs[:1]
     ds = build_dataset(task, args, logs)

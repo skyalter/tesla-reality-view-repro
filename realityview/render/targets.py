@@ -6,9 +6,12 @@ The chase view has no ground truth, so every target image comes with
     confidence = alpha * V * D
 
     alpha   accumulated opacity of the render
-    V       visibility: min(1, E[n_obs] / 2), where n_obs of a Gaussian is the number of input views other than
+    V       visibility: min(1, E[n_obs] / 2), where n_obs of a Gaussian is the number of views other than
             its source view in which it passes a depth-consistency check (``count_observations``); E[.] is the
-            alpha-weighted mean over the Gaussians that make up a pixel
+            alpha-weighted mean over the Gaussians that make up a pixel. Which views are asked: with one
+            input moment per sample, the other cameras of the Gaussian's own moment and all cameras of the
+            other merged moments (``count_merged_observations``); with two input moments per sample (the
+            set-up until 2026-12-02), the other views of the Gaussian's own sample
     D       depth consistency: exp(-sigma / (0.05 E[z])), sigma = sqrt(max(E[z^2] - E[z]^2, 0)), z = depth of
             each Gaussian in the chase camera; low where surfaces at different depths are blended
 
@@ -47,28 +50,82 @@ def transform_gaussians(g: Gaussians, dst_T_src: torch.Tensor) -> Gaussians:
 
 @torch.no_grad()
 def count_observations(g: Gaussians, depth: torch.Tensor, K: torch.Tensor, ref_T_cam: torch.Tensor,
-                       tolerance: float = 0.05) -> torch.Tensor:
-    """How many input views other than its own see each Gaussian at the depth they predict: (G,) float.
+                       tolerance: float = 0.05, *, own_views: bool = True,
+                       views_T_g: torch.Tensor | None = None) -> torch.Tensor:
+    """How many views other than its own see each Gaussian at the depth they predict: (G,) float.
 
-    A Gaussian counts as observed by view v (v != g.view) when its centre projects inside the image of v, in
-    front of the camera, and its depth z in v is within ``tolerance`` (relative) of the depth v predicts at the
-    nearest pixel: |z - d| <= tolerance * d. ``depth`` (N, H, W), ``K`` (N, 3, 3), ``ref_T_cam`` (N, 4, 4) are
-    the input views of the sample the Gaussians were made from (the same reference frame).
+    A Gaussian counts as observed by view v when its centre projects inside the image of v, in front of the
+    camera, and its depth z in v is within ``tolerance`` (relative) of the depth v predicts at the nearest
+    pixel: |z - d| <= tolerance * d. ``depth`` (N, H, W), ``K`` (N, 3, 3), ``ref_T_cam`` (N, 4, 4) are a set
+    of views with predicted depth.
+
+    ``own_views`` (default): the views are the input views the Gaussians were made from, in the same
+    reference frame; a Gaussian is not asked about its own view (v != g.view). With ``own_views=False`` the
+    views are those of another moment and every view is asked; ``views_T_g`` (4, 4) then maps the frame of
+    the Gaussians to the reference frame of the views (applied in float64).
     """
     N, H, W = depth.shape
     counts = torch.zeros(len(g), dtype=torch.float32, device=g.means.device)
-    means = g.means.float()
+    if views_T_g is None:
+        means = g.means.float()
+    else:
+        T = torch.as_tensor(views_T_g, dtype=torch.float64, device=g.means.device)
+        means = (g.means.double() @ T[:3, :3].T + T[:3, 3]).float()
     for v in range(N):
         uv, z = project(means, ref_T_cam[v].float(), K[v].float())
         u = torch.round(uv[:, 0])
         r = torch.round(uv[:, 1])
-        inside = (z > 0) & (u >= 0) & (u <= W - 1) & (r >= 0) & (r <= H - 1) & (g.view != v)
+        inside = (z > 0) & (u >= 0) & (u <= W - 1) & (r >= 0) & (r <= H - 1)
+        if own_views:
+            inside = inside & (g.view != v)
         ui = u.clamp(0, W - 1).long()
         ri = r.clamp(0, H - 1).long()
         d = depth[v].float()[ri, ui]
         ok = inside & (d > 0) & ((z - d).abs() <= tolerance * d)
         counts += ok.float()
     return counts
+
+
+@torch.no_grad()
+def count_merged_observations(moments: dict, tolerance: float = 0.05, cache: dict | None = None,
+                              device=None) -> dict:
+    """Observation counts when the Gaussians of several single-moment samples are merged: {key: (G,) float}.
+
+    ``moments`` maps a key (the moment index) to a dict with
+        g            the Gaussians of that moment, in its own reference frame
+        n_obs        (G,) what the other cameras of the same moment confirm (``count_observations``)
+        depth, K, ref_T_cam   (N, H, W), (N, 3, 3), (N, 4, 4): the input views of that moment with their
+                     predicted depth, in the same reference frame
+        city_T_ref   (4, 4) float64, that reference frame -> a frame common to all moments
+    For every moment the result is n_obs plus the number of views of the other moments that see the Gaussian
+    at the depth they predict. A surface that the same camera sees again half a second later is confirmed
+    this way; something that has moved or is hidden at the other moment is not.
+
+    ``cache`` (a dict the caller keeps) stores the count of every ordered pair of moments, so that a pair
+    shared by several merges is computed once; the caller removes the entries of moments it has dropped
+    (keys are (key, other key)). ``device`` is where the counting runs (default: where the Gaussians are).
+    """
+    out = {}
+    for a, A in moments.items():
+        g = A["g"]
+        dev = device or g.means.device
+        total = A["n_obs"].to(dev).float().clone()
+        g_dev = None
+        for b, B in moments.items():
+            if b == a:
+                continue
+            pair = cache.get((a, b)) if cache is not None else None
+            if pair is None:
+                if g_dev is None:
+                    g_dev = g.__class__(**{k: v.to(dev) for k, v in g.__dict__.items()})
+                b_T_a = torch.linalg.inv(B["city_T_ref"].double()) @ A["city_T_ref"].double()
+                pair = count_observations(g_dev, B["depth"].to(dev), B["K"].to(dev), B["ref_T_cam"].to(dev),
+                                          tolerance, own_views=False, views_T_g=b_T_a).to(torch.uint8).cpu()
+                if cache is not None:
+                    cache[(a, b)] = pair
+            total += pair.to(dev).float()
+        out[a] = total
+    return out
 
 
 def depth_jumps(depth: torch.Tensor) -> torch.Tensor:

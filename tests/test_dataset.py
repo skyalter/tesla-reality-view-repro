@@ -111,11 +111,20 @@ class TestStage1Synthetic(unittest.TestCase):
         for with_zip in (False, True):
             with tempfile.TemporaryDirectory() as root:
                 build_fake_root(root, with_zip=with_zip)
-                ds = Stage1Dataset(root, "val", ["fake"])
+                # the default: the 7 cameras of the moment alone; every complete moment is a sample
+                single = Stage1Dataset(root, "val", ["fake"])
+                self.assertEqual([i for _, i in single.samples], [i for i in range(N_FRAMES) if i != 3])
+                s1 = single[[i for _, i in single.samples].index(10)]
+                self.check_sample(s1, 7)
+                self.assertEqual(s1["slot"].tolist(), [0] * 7)
+                # two input moments (the set-up until 2026-12-02)
+                ds = Stage1Dataset(root, "val", ["fake"], input_offsets=(0, -10))
                 # moments 10..29 except 3+10=13 (t-10 incomplete) and 3 itself (< 10)
                 self.assertEqual(len(ds), len([i for i in range(10, N_FRAMES) if i != 13]))
                 s = ds[0]
                 self.check_sample(s, 14)
+                for key in ("images", "K", "ref_T_cam", "dt", "depth"):
+                    self.assertTrue(torch.equal(s[key][:7], s1[key]), key)
                 self.assertEqual(s["moment"], 10)
                 self.assertEqual(s["cam_id"].tolist(), list(range(7)) * 2)
                 self.assertEqual(s["slot"].tolist(), [0] * 7 + [1] * 7)
@@ -139,7 +148,7 @@ class TestStage1Synthetic(unittest.TestCase):
             self.assertIn("depth_single", s)
             self.assertEqual(tuple(s["box_mask"].shape), (21, 392, 518))
             for mode, n_img in (("split", 16), ("letterbox", 14)):
-                s = Stage1Dataset(root, "val", ["fake"], front_center_mode=mode)[0]
+                s = Stage1Dataset(root, "val", ["fake"], input_offsets=(0, -10), front_center_mode=mode)[0]
                 self.check_sample(s, n_img)
             with self.assertRaises(ValueError):
                 Stage1Dataset(root, "val", ["fake"], front_center_mode="other")
@@ -150,7 +159,7 @@ class TestReferenceAndViews(unittest.TestCase):
         """With inputs that exclude t, poses and dt still refer to the front-center camera at t."""
         with tempfile.TemporaryDirectory() as root:
             build_fake_root(root)
-            base = Stage1Dataset(root, "val", ["fake"])
+            base = Stage1Dataset(root, "val", ["fake"], input_offsets=(0, -10))
             ds = Stage1Dataset(root, "val", ["fake"], input_offsets=(-10,))
             # t must itself be complete: moment 3 is incomplete, so t = 3 is never a sample
             self.assertNotIn(3, [i for _, i in ds.samples])
@@ -214,9 +223,10 @@ class TestStage1Real(unittest.TestCase):
         if not log_id:
             with open(os.path.join(_util.REPO, "data_lists", "av2_val_report20.txt")) as f:
                 log_id = f.readline().strip()
-        ds = Stage1Dataset(root, split, [log_id], allow_missing_logs=True)
+        ds = Stage1Dataset(root, split, [log_id], input_offsets=(0, -10), allow_missing_logs=True)
         if len(ds) == 0:
             raise unittest.SkipTest(f"{split}/{log_id} not processed under RV_PROCESSED_ROOT")
+        self.assertEqual(tuple(Stage1Dataset(root, split, [log_id])[0]["images"].shape), (7, 3, 392, 518))
         self.assertGreaterEqual(len(ds), 300)
         s = ds[len(ds) // 2]
         self.assertEqual(tuple(s["images"].shape), (14, 3, 392, 518))

@@ -13,7 +13,7 @@ import torch
 from realityview.data.config import CAMS, FRONT_CENTER, default_config, init_root_config
 from realityview.data.dataset import Stage1Dataset
 from realityview.data.geometry import make_se3, quat_to_rotmat, se3_inv
-from realityview.data.head_dataset import Stage1HeadDataset, target_candidates
+from realityview.data.head_dataset import Stage1HeadDataset, pick_targets, target_candidates
 from realityview.data.images import scale_intrinsics, stored_size
 from realityview.data.lidar_depth import SparseDepth
 from realityview.data.store import SKY_DONE, depth_relpath, depth_to_bytes, img_relpath, sky_relpath, write_bytes
@@ -119,7 +119,8 @@ def build_head_root(root):
     return complete
 
 
-# moments that pass valid_stage2, the default input offsets and the displacement threshold
+# moments that pass valid_stage2 (which asks for i and i - 10 complete, whatever the input offsets) and the
+# displacement threshold
 MOMENTS = [i for i in range(20, 40) if i not in INCOMPLETE and i - 10 not in INCOMPLETE and i not in STANDING]
 
 PER_VIEW = ("images", "K", "ref_T_cam", "dt", "cam_id", "view", "timestamp_ns", "depth", "depth_flag",
@@ -144,22 +145,23 @@ class TestHeadDataset(unittest.TestCase):
         ds = self.ds()
         self.assertEqual([i for _, i in ds.samples], MOMENTS)
         self.assertEqual(len(ds.sample_offsets), len(ds))
-        for (_, i), k in zip(ds.samples, ds.sample_offsets):
+        for (_, i), (k,) in zip(ds.samples, ds.sample_offsets):
             self.assertLessEqual(abs(k), 20)
-            for o in (0, -10):
-                self.assertGreater(abs(k - o), 3)
+            self.assertGreater(abs(k), 3)
             self.assertTrue(self.complete[i + k])
-            self.assertIn(k, target_candidates(self.complete, i, (0, -10), 20, 3))
-        # 27 candidates when nothing nearby is incomplete; incomplete moments are never targets
+            self.assertIn(k, target_candidates(self.complete, i, (0,), 20, 3))
+        # 34 candidates when nothing nearby is incomplete (27 with the two input moments); incomplete
+        # moments are never targets
+        self.assertEqual(len(target_candidates(np.ones(60, bool), 30, (0,), 20, 3)), 34)
         self.assertEqual(len(target_candidates(np.ones(60, bool), 30, (0, -10), 20, 3)), 27)
-        self.assertNotIn(20, target_candidates(self.complete, 34, (0, -10), 20, 3))
-        self.assertNotIn(5, target_candidates(self.complete, 20, (0, -10), 20, 3))
+        self.assertNotIn(20, target_candidates(self.complete, 34, (0,), 20, 3))
+        self.assertNotIn(5, target_candidates(self.complete, 20, (0,), 20, 3))
         # deterministic per index and independent of construction / reading order
         again = self.ds()
         self.assertEqual(again.sample_offsets, ds.sample_offsets)
         idx = len(ds) // 2
         _ = again[0]
-        self.assertEqual(int(again[idx]["tgt_offset"]), ds.sample_offsets[idx])
+        self.assertEqual(tuple(again[idx]["tgt_offset"].tolist()), ds.sample_offsets[idx])
         self.assertTrue(torch.equal(again[idx]["tgt_images"], ds[idx]["tgt_images"]))
         self.assertGreater(len(set(ds.sample_offsets)), 3)
         other = self.ds(seed=1)
@@ -167,14 +169,63 @@ class TestHeadDataset(unittest.TestCase):
         self.assertNotEqual(other.sample_offsets, ds.sample_offsets)
         # the window and the gap are configurable
         narrow = self.ds(max_target_frames=6, min_gap_frames=2)
-        for (_, i), k in zip(narrow.samples, narrow.sample_offsets):
+        for (_, i), (k,) in zip(narrow.samples, narrow.sample_offsets):
             self.assertIn(k, (-6, -5, -4, -3, 3, 4, 5, 6))
+
+    def test_two_input_moments(self):
+        """The set-up until 2026-12-02: the moment and the one 10 frames earlier."""
+        ds = self.ds(input_offsets=(0, -10))
+        self.assertEqual([i for _, i in ds.samples], MOMENTS)
+        for (_, i), (k,) in zip(ds.samples, ds.sample_offsets):
+            for o in (0, -10):
+                self.assertGreater(abs(k - o), 3)
+            self.assertIn(k, target_candidates(self.complete, i, (0, -10), 20, 3))
+        s = ds[0]
+        self.check_shapes(s, 14, 7)
+        self.assertEqual(s["slot"].tolist(), [0] * 7 + [1] * 7)
+
+    def test_several_targets(self):
+        cand = list(range(-20, -3)) + list(range(4, 21))
+        for i in range(50):
+            one = pick_targets(cand, 1, 0, "log", i)
+            two = pick_targets(cand, 2, 0, "log", i)
+            self.assertEqual(len(one), 1)
+            self.assertIn(one[0], two)            # the first pick does not depend on how many follow
+            self.assertTrue(two[0] < 0 < two[1])  # one earlier, one later
+            three = pick_targets(cand, 3, 0, "log", i)
+            self.assertEqual(len(set(three)), 3)
+            self.assertEqual(list(three), sorted(three))
+        self.assertEqual(len(set(pick_targets([4, 5, 6], 2, 0, "log", 1))), 2)  # one side only: still two
+        self.assertIsNone(pick_targets([4], 2, 0, "log", 1))
+        ds = self.ds(targets_per_sample=2)
+        one = self.ds()
+        self.assertEqual(ds.samples, one.samples)
+        idx = len(ds) // 2
+        offsets = ds.sample_offsets[idx]
+        self.assertEqual(len(offsets), 2)
+        self.assertIn(one.sample_offsets[idx][0], offsets)
+        s = ds[idx]
+        self.check_shapes(s, 7, 14, targets=2)
+        self.assertEqual(s["tgt_offset"].tolist(), list(offsets))
+        self.assertEqual(s["tgt_slot"].tolist(), [0] * 7 + [1] * 7)
+        self.assertEqual(s["tgt_cam_id"].tolist(), list(range(7)) * 2)
+        # every target moment is what reading it alone gives
+        for j, k in enumerate(offsets):
+            fixed = self.ds(target_offsets=[k])
+            r = fixed[fixed.samples.index(ds.samples[idx])]
+            for key in PER_VIEW:
+                self.assertTrue(torch.equal(s["tgt_" + key][7 * j:7 * j + 7], r["tgt_" + key]), (k, key))
+        # a moment with too few candidates is left out
+        self.assertEqual(len(self.ds(targets_per_sample=2, max_target_frames=4, min_gap_frames=3)),
+                         sum(len(target_candidates(self.complete, i, (0,), 4, 3)) >= 2 for i in MOMENTS))
+        with self.assertRaises(ValueError):
+            self.ds(targets_per_sample=0)
 
     def test_fixed_offsets(self):
         ds = self.ds(target_offsets=[0, 10, 20])
         expect = [(i, k) for i in MOMENTS for k in (0, 10, 20) if self.complete[i + k]]
         self.assertEqual(len(expect), 3 * len(MOMENTS) - 1)  # 34 + 20 = 54 is incomplete
-        self.assertEqual([(i, k) for (_, i), k in zip(ds.samples, ds.sample_offsets)], expect)
+        self.assertEqual([(i, k) for (_, i), (k,) in zip(ds.samples, ds.sample_offsets)], expect)
         n = expect.index((MOMENTS[3], 10))
         s = ds[n]
         self.assertEqual(int(s["tgt_offset"]), 10)
@@ -188,8 +239,8 @@ class TestHeadDataset(unittest.TestCase):
             self.ds(target_offsets="all")
 
     def test_target_pose_and_ego_frame(self):
-        ds = self.ds(target_offsets=[-17, 13])
-        n = [m for m, ((_, i), k) in enumerate(zip(ds.samples, ds.sample_offsets)) if i == 27 and k == 13][0]
+        ds = self.ds(target_offsets=[-17, 13], input_offsets=(0, -10))
+        n = [m for m, ((_, i), k) in enumerate(zip(ds.samples, ds.sample_offsets)) if i == 27 and k == (13,)][0]
         s = ds[n]
         cam_T_ref = se3_inv(city_T_ego_at(cam_ts(0, 27)) @ ego_T_cam_of(0))
         for c_i in range(7):
@@ -213,7 +264,7 @@ class TestHeadDataset(unittest.TestCase):
         self.assertEqual(len(self.ds(min_displacement_m=5.0)), 0)
         self.assertGreaterEqual(float(moving[0]["displacement_m"]), 0.5)
 
-    def check_shapes(self, s, n, m):
+    def check_shapes(self, s, n, m, targets=1):
         H, W = 392, 518
         want = {
             "images": ((n, 3, H, W), torch.uint8), "K": ((n, 3, 3), torch.float32),
@@ -229,7 +280,7 @@ class TestHeadDataset(unittest.TestCase):
             "tgt_timestamp_ns": ((m,), torch.int64), "tgt_depth": ((m, H, W), torch.float32),
             "tgt_depth_flag": ((m, H, W), torch.uint8), "tgt_ego_mask": ((m, H, W), torch.bool),
             "tgt_box_mask": ((m, H, W), torch.uint8), "tgt_sky": ((m, H, W), torch.float32),
-            "tgt_offset": ((), torch.int64),
+            "tgt_offset": ((targets,), torch.int64), "tgt_slot": ((m,), torch.int64),
         }
         for key, (shape, dtype) in want.items():
             self.assertEqual(tuple(s[key].shape), shape, key)
@@ -240,9 +291,9 @@ class TestHeadDataset(unittest.TestCase):
     def test_target_equals_reading_it_as_input(self):
         for mode, m in (("crop", 7), ("split", 8)):
             ds = self.ds(target_offsets=[-14, 11], front_center_mode=mode)
-            n = [j for j, ((_, i), k) in enumerate(zip(ds.samples, ds.sample_offsets)) if i == 28 and k == 11][0]
+            n = [j for j, ((_, i), k) in enumerate(zip(ds.samples, ds.sample_offsets)) if i == 28 and k == (11,)][0]
             s = ds[n]
-            self.check_shapes(s, 2 * m, m)
+            self.check_shapes(s, m, m)
             self.assertEqual(s["tgt_cam_id"].tolist(), s["cam_id"][:m].tolist())
             self.assertEqual(s["tgt_view"].tolist(), s["view"][:m].tolist())
             self.assertTrue((s["tgt_box_mask"] & 1).any() and (s["tgt_box_mask"] & 2).any())
@@ -274,12 +325,12 @@ class TestHeadDatasetReal(unittest.TestCase):
         s = ds[idx]
         print(f"\n[head dataset] {log_id} sample {idx}: tgt_offset {int(s['tgt_offset'])}, "
               f"{time.perf_counter() - t0:.2f} s")
-        self.assertEqual(tuple(s["images"].shape), (14, 3, 392, 518))
+        self.assertEqual(tuple(s["images"].shape), (7, 3, 392, 518))
         self.assertEqual(tuple(s["tgt_images"].shape), (7, 3, 392, 518))
         self.assertEqual(tuple(s["tgt_sky"].shape), (7, 392, 518))
         k = int(s["tgt_offset"])
-        self.assertEqual(k, ds.sample_offsets[idx])
-        self.assertTrue(abs(k) <= 20 and abs(k) > 3 and abs(k + 10) > 3)
+        self.assertEqual((k,), ds.sample_offsets[idx])
+        self.assertTrue(abs(k) <= 20 and abs(k) > 3)
         self.assertGreaterEqual(float(s["displacement_m"]), 0.5)
         self.assertLess(float((s["tgt_dt"] - 0.05 * k).abs().max()), 0.0230)
         cov = (s["tgt_depth"] > 0).float().mean().item()

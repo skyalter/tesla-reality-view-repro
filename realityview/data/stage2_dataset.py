@@ -2,8 +2,9 @@
 
 One sample = a clip of ``clip_frames`` consecutive moments (default 41 = 2 s at 20 Hz) seen from one target
 camera, plus the inputs of M conditioning moments spread over the clip (every ``cond_every_frames`` moments,
-default 8, so M = 6). Each conditioning moment has the usual 14 input views of stage 1 (7 cameras at the
-moment and 10 frames earlier).
+default 8, so M = 6). Each conditioning moment has the input views the stage-1 network was trained with
+(``input_offsets``): the 7 cameras at the moment (N = 7), or with ``(0, -10)`` also the 7 cameras 10 frames
+earlier (N = 14, the set-up until 2026-12-02).
 
 Two kinds of target:
     chase   the chase-camera images rendered by ``scripts/render_targets.py`` with their confidence;
@@ -14,7 +15,7 @@ Two kinds of target:
 The sample index decides everything (clip, kind, camera), as the training loop requires: with both kinds
 available an index runs over (clip start) x (7 chase + 7 real cameras), so the two kinds are half and half.
 
-Keys of a sample (M moments, N = 14 views, T clip frames, F = 1 + (T - 1) / 4 latent frames, (h, w) the
+Keys of a sample (M moments, N views per moment, T clip frames, F = 1 + (T - 1) / 4 latent frames, (h, w) the
 latent grid = target size / 8):
     images        uint8 (M, N, 3, 392, 518); the removed camera's images are zero
     K             float32 (M, N, 3, 3)
@@ -182,7 +183,7 @@ class Stage2Dataset(Stage1Dataset):
                  confidence: str = "soft",
                  with_context: bool = False, paste_root=None, with_objects: bool = False, with_other: bool = False,
                  min_travel_m: float = 3.0, min_shift_m: float = 15.0,
-                 input_offsets=(0, -10), front_center_mode: str = "crop",
+                 input_offsets=(0,), front_center_mode: str = "crop",
                  require_checks: bool = True, allow_missing_logs: bool = False):
         super().__init__(processed_root, split, log_ids, input_offsets=input_offsets,
                          front_center_mode=front_center_mode, require_checks=require_checks,

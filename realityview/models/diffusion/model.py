@@ -2,7 +2,7 @@
 diffusion backbone with the feature cross-attention, and the conditioner.
 
 One training sample (see ``data/stage2_dataset.py``) is a clip of T frames seen from the target camera plus
-M conditioning moments, each with the usual 14 input views. Per latent frame the diffusion backbone looks at
+M conditioning moments, each with the input views of stage 1 (7, or 14 with two input moments). Per latent frame the diffusion backbone looks at
 the tokens of one conditioning moment: latent frame j uses moment ``min(j // cond_every, M - 1)``.
 
     forward(batch, sigma, noise, drop) -> {"pred", "target", "latents"}      training

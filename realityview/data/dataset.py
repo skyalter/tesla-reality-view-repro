@@ -1,7 +1,7 @@
-"""Training-time reader for stage 1 (backbone): 7 cameras x input moments, first version.
+"""Training-time reader for stage 1 (backbone): 7 cameras x input moments.
 
-One sample = one moment t of one log. For every input offset (default t and t - 10 frames = t - 0.5 s)
-and every camera (order of ``CAMS``; the front-center camera gives one or two views, see below) it
+One sample = one moment t of one log. For every input offset (default: t alone; (0, -10) adds the moment
+10 frames = 0.5 s earlier, the set-up until 2026-12-02) and every camera (order of ``CAMS``; the front-center camera gives one or two views, see below) it
 returns, slot-major:
 
     images      uint8  (N, 3, H, W) RGB, H x W = 392 x 518
@@ -27,7 +27,7 @@ returns, slot-major:
 Normalisation is left to the GPU.
 
 Two switches are configuration:
-- ``input_offsets``: which moments are inputs, in front-center frames relative to t (default (0, -10));
+- ``input_offsets``: which moments are inputs, in front-center frames relative to t (default (0,));
 - ``front_center_mode``: how the stored 518x684 front-center image becomes 518x392 input
   ("crop" default: rows 146..538; "split": two views, rows 0..392 and 292..684; "letterbox": whole image
   shrunk to 297x392 and padded), see ``images.front_center_views``.
@@ -54,7 +54,7 @@ def valid_moments(moments, offsets) -> np.ndarray:
     """Moments i for which every i + offset exists and is complete (all 7 cameras within tolerance).
 
     The reference moment t = i itself must be complete too (it defines the reference frame and dt). With the
-    default offsets (0, -10) this is exactly the ``valid_stage1`` column of moments.parquet."""
+    offsets (0, -10) this is exactly the ``valid_stage1`` column of moments.parquet."""
     complete = moments["complete"].to_numpy(bool)
     n = len(complete)
     ok = complete.copy()
@@ -83,7 +83,7 @@ def load_root_ego_masks(processed_root: str, cfg: dict) -> dict[str, np.ndarray]
 
 
 class Stage1Dataset(Dataset):
-    def __init__(self, processed_root: str, split: str, log_ids, input_offsets=(0, -10),
+    def __init__(self, processed_root: str, split: str, log_ids, input_offsets=(0,),
                  front_center_mode: str = "crop", depth_layer: str = "acc", load_single_layer: bool = False,
                  with_box_masks: bool = False, with_sky: bool = False, require_checks: bool = True,
                  allow_missing_logs: bool = False):

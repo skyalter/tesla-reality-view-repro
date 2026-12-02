@@ -31,7 +31,8 @@ data:
   train_logs: data_lists/av2_train_stage1.txt
   train_first: 150
   eval_logs: data_lists/av2_val_dev10.txt
-  input_offsets: [0, -10]
+  input_offsets: [0]          # as the backbone was trained; two moments: configs/stage1_head_two_moments.yaml
+  targets_per_sample: 2       # other moments (one earlier, one later where possible) each step is compared with
   front_center_mode: crop
 
 loss:
