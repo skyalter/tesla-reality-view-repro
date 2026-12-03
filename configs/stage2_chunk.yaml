@@ -1,0 +1,68 @@
+# Stage 2 with the fixed time structure (specs/method.md 1.1): the chase view is drawn chunk by chunk
+# (8 frames), each chunk starting from the previous one with noise added, from the camera features of the
+# current chunk and of the history, placed on the picture position by position. The first chunk of a drive
+# starts from pure noise. Described in specs/diffusion.md.
+#
+#   torchrun --nproc_per_node=4 scripts/train.py --config configs/stage2_chunk.yaml \
+#       --set run_dir=<dir> data.root=<processed root> data.chase_root=<render_targets output> \
+#             model.weights_root=<weights dir> model.stage1.head_checkpoint=<last.pt of the stage1_head run>
+#
+# Values not listed here keep the defaults in realityview/tasks/stage2_chunk.py and
+# realityview/engine/trainer.py.
+task: stage2_chunk
+seed: 0
+total_steps: 10000
+batch_size: 4                 # per GPU; a sample is 17 frames of the chase view and 8 x 7 camera images
+eval_batch_size: 1
+num_workers: 8
+optimizer: {betas: [0.9, 0.999], weight_decay: 0.01, no_decay_1d: true}
+schedule: {warmup_steps: 200, min_lr: 1.0e-4}   # min_lr at the learning rates: constant after the warm-up
+grad_clip: 1.0
+log_every: 20
+checkpoint_every: 500
+keep_every: 2500
+eval_every: 1000
+
+model:
+  dit: wan2.1-t2v-1.3b
+  weights_root: ${RV_WEIGHTS}
+  stage1:
+    name: da3-large-1.1
+    head_checkpoint: ${RV_HEAD_CHECKPOINT}    # last.pt of the stage1_head run
+    pose_scale: 20.0
+  scope: adapters+self_attn
+  lr_new: 1.0e-4
+  lr_pretrained: 1.0e-4       # the self-attention learns as fast as the new layers
+  features:
+    align: ego_motion         # every feature moment is moved to the time of the latent frame it is shown to;
+                              # own_time = each moment as the chase camera saw it at its own time
+    reduce_dim: 192
+    init_scale: 0.1           # the new input starts at a tenth of the size of the patch embedding, not at zero
+    drop_prob: 0.1
+    cross_attention: false    # the old feature cross-attention; measured to stay unused
+  history:
+    sigma: [0.7, 0.7]         # noise added to the previous chunk (a range; drawn uniformly per sample)
+    first_prob: 0.2           # share of samples trained as the first chunk of a drive (no history)
+    context: none             # prev / lead+prev: earlier latent frames stay in the sequence as reference
+    context_sigma: 0.0
+  paste: {enabled: false}
+
+data:
+  root: ${RV_PROCESSED}
+  chase_root: ${RV_CHASE}     # the targets
+  history_root: null          # where the previous chunk is read from; null = the targets
+  paste_root: null
+  video_root: null            # front-center photos next to the sampled pictures (optional)
+  train_logs: data_lists/av2_train_stage1.txt
+  train_first: 150
+  eval_logs: data_lists/av2_val_dev10.txt   # needs their chase targets; null = no evaluation
+  eval_clips: 16              # clips in which the vehicle moves; all get the check table
+  eval_train_clips: 8         # the same on training logs, reported apart
+  size: [832, 480]
+
+# frames: current = only the chunk that is generated is scored; all = reference frames too (only with
+# history.context and context_sigma > 0)
+loss: {empty: fill, confidence: soft, w_min: 0.0, c_ref: 0.5, alpha_min: 0.5, empty_alpha: 0.05, frames: current}
+# history_sigma null = the middle of model.history.sigma; clips = how many of the evaluation clips are also
+# sampled (pictures and PSNR); guidance 1 = none
+sample: {steps: 20, shift: 5.0, history_sigma: null, guidance: 1.0, clips: 8}

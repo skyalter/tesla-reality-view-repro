@@ -78,6 +78,19 @@ lighthouse/submit.sh diffusion --config stage2_fill --gpus 4    # and the other
 lighthouse/submit.sh sample --run stage2_blank                  # 1 GPU: videos of training and tuning logs
 ```
 
+Stage 2 with the fixed time structure (`stage2_chunk`: 8-frame chunks, each starting from the previous one
+with noise added; the configurations are `stage2_chunk` and, as a floor, `stage2_chunk_copy`). Training uses
+the same `diffusion` job; every evaluation writes `samples/step_<n>/check_table.md` into the run directory.
+The previous chunk is read from the chase targets unless `data.history_root` names another targets
+directory:
+
+```bash
+lighthouse/submit.sh diffusion --config stage2_chunk_copy --gpus 1 --hours 2 --name chunk_smoke -- total_steps=100 stop_at_step=50   # try it; twice
+lighthouse/submit.sh diffusion --config stage2_chunk_copy --gpus 4 --chase <targets job>   # the floor: must copy
+lighthouse/submit.sh diffusion --config stage2_chunk --gpus 4 --chase <targets job>        # features and history only
+lighthouse/submit.sh rollout --run stage2_chunk --chase <targets job>                      # 1 GPU: whole stretches, chunk by chunk
+```
+
 `targets` renders with the arguments in `RV_TARGET_ARGS` (default in `jobs/targets.sh`); arguments after `--`
 are added behind them and win, e.g. `-- --back 10 --up 6 --pitch 14`.
 
@@ -97,5 +110,5 @@ rendered chase images are copied there through rclone; processed data stays on s
 | `submit_test_env.sh` | the same check as a queued batch job |
 | `check_nas.sh` | checks that rclone can write to the place results are copied to |
 | `setup_head.sh` | adds what the Gaussian head needs: `lpips` and the VGG weights it loads |
-| `submit.sh` | submits a job: `preprocess`, `sky`, `baseline`, `train`, `head`, `targets`, `frames`, `diffusion` or `sample` (bodies in `jobs/`) |
+| `submit.sh` | submits a job: `preprocess`, `sky`, `baseline`, `train`, `head`, `targets`, `frames`, `diffusion`, `sample` or `rollout` (bodies in `jobs/`) |
 | `common.sh` | shared settings, sourced by the others |

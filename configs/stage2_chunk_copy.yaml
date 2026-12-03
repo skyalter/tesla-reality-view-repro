@@ -1,0 +1,19 @@
+# The floor of stage2_chunk: besides the camera features and the noised previous chunk the model gets the
+# target itself laid over its input (data.paste_root = data.chase_root). Nothing has to be learned but to
+# copy; the sampled picture has to equal the pasted one up to the autoencoder. If this fails, the path from
+# the noised previous chunk, the per-chunk encoding or the training loop is broken.
+#
+#   python scripts/train.py --config configs/stage2_chunk_copy.yaml \
+#       --set run_dir=<dir> data.root=<processed root> data.chase_root=<targets> data.paste_root=<targets> \
+#             model.weights_root=<weights dir> model.stage1.head_checkpoint=<last.pt of the stage1_head run>
+base: stage2_chunk.yaml
+total_steps: 2000
+checkpoint_every: 500
+keep_every: 0
+eval_every: 500
+
+model:
+  paste: {enabled: true, init_scale: 0.1, init_noise: 0.1, drop_prob: 0.0}
+
+data:
+  paste_root: ${RV_CHASE}

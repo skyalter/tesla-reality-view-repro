@@ -144,11 +144,15 @@ class WanAttentionBlock(nn.Module):
             self.norm_feat = self.feat_attn = None
 
     def forward(self, x, e, rope, context, feat_tokens=None, feat_mask=None):
-        """x (B, L, C) single precision; e (B, 6, C); context (B, Lt, C) text tokens;
+        """x (B, L, C) single precision; e (B, 6, C), or (B, L, 6, C) with a time step per token; context
+        (B, Lt, C) text tokens;
         feat_tokens (B, F, Lc, C) camera feature tokens per latent frame (L = F * tokens per frame), or None;
         feat_mask (B, Lc) bool, True = the token exists (None = all)."""
         with torch.autocast(x.device.type, enabled=False):
-            e = (self.modulation.float() + e.float()).chunk(6, dim=1)
+            if e.dim() == 4:                                    # (B, L, 6, C): a time step per token
+                e = [c.squeeze(2) for c in (self.modulation.float() + e.float()).chunk(6, dim=2)]
+            else:
+                e = (self.modulation.float() + e.float()).chunk(6, dim=1)
         y = self.self_attn(self.norm1(x).float() * (1 + e[1]) + e[0], rope)
         x = x + y.float() * e[2]
         x = x + self.cross_attn(self.norm3(x), context).float()
@@ -171,7 +175,10 @@ class Head(nn.Module):
 
     def forward(self, x, e):
         with torch.autocast(x.device.type, enabled=False):
-            e = (self.modulation.float() + e.float().unsqueeze(1)).chunk(2, dim=1)
+            if e.dim() == 3:                                    # (B, L, C): a time step per token
+                e = [c.squeeze(2) for c in (self.modulation.float() + e.float().unsqueeze(2)).chunk(2, dim=2)]
+            else:
+                e = (self.modulation.float() + e.float().unsqueeze(1)).chunk(2, dim=1)
             return self.head(self.norm(x).float() * (1 + e[1]) + e[0])
 
 
@@ -179,7 +186,8 @@ class WanDiT(nn.Module):
     """forward(x, t, text, feat_tokens=None, extra=None) -> prediction with the shape of x.
 
         x            (B, 16, F, H, W) noisy latents
-        t            (B,) time step in 0..1000 (= 1000 x noise level)
+        t            (B,) time step in 0..1000 (= 1000 x noise level), or (B, F) with one per latent frame
+        time_extra   (B, dim) added to the time embedding before its projection, or None
         text         (B, L, text_dim) or (L, text_dim) text-encoder output, L <= text_len (padded with zeros
                      to text_len like the original)
         feat_tokens  (B, F, Lc, dim) camera feature tokens of each latent frame, or None (no such condition)
@@ -239,7 +247,7 @@ class WanDiT(nn.Module):
         return self._rope_cache[key]
 
     def forward(self, x, t, text, feat_tokens: Optional[torch.Tensor] = None, extra: Optional[torch.Tensor] = None,
-                feat_mask: Optional[torch.Tensor] = None):
+                feat_mask: Optional[torch.Tensor] = None, time_extra: Optional[torch.Tensor] = None):
         b = x.shape[0]
         x = self.patch_embedding(x.to(self.patch_embedding.weight.dtype))
         grid = x.shape[2:]
@@ -248,8 +256,17 @@ class WanDiT(nn.Module):
             x = x + extra.float()
         rope = self._rope(grid, x.device)
         with torch.autocast(x.device.type, enabled=False):
-            e = self.time_embedding(sinusoidal_embedding_1d(self.freq_dim, t).float())
+            per_frame = t.dim() == 2
+            if per_frame and t.shape[1] != grid[0]:
+                raise ValueError(f"t has {t.shape[1]} frames, the latents have {grid[0]}")
+            e = self.time_embedding(sinusoidal_embedding_1d(self.freq_dim, t.reshape(-1)).float())
+            if time_extra is not None:
+                e = e + (time_extra.float().repeat_interleave(grid[0], dim=0) if per_frame else time_extra.float())
             e0 = self.time_projection(e).unflatten(1, (6, self.dim))
+            if per_frame:                                       # one time step per latent frame -> per token
+                n = grid[1] * grid[2]
+                e = e.view(b, grid[0], 1, self.dim).expand(-1, -1, n, -1).reshape(b, -1, self.dim)
+                e0 = e0.view(b, grid[0], 1, 6, self.dim).expand(-1, -1, n, -1, -1).reshape(b, -1, 6, self.dim)
         if text.dim() == 2:
             text = text.unsqueeze(0).expand(b, -1, -1)
         if text.shape[1] < self.text_len:

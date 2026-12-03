@@ -13,17 +13,21 @@
 #   targets      render the chase-camera images of a list of logs with the head      --gpus N
 # Stage 2
 #   frames       cut the photos of all cameras to the picture size of the diffusion model   CPU only
-#   diffusion    train the diffusion model (--config NAME, for example stage2_copy,  --gpus N
-#                stage2_inpaint_blank, stage2_inpaint_fill; the last two need --paste)
-#   sample       sample videos from a trained diffusion model (--run NAME)           1 GPU
+#   diffusion    train the diffusion model (--config NAME, for example stage2_chunk, --gpus N
+#                stage2_chunk_copy; of the older set-ups stage2_copy, stage2_inpaint_blank,
+#                stage2_inpaint_fill, the last two need --paste)
+#   sample       sample videos from a trained diffusion model (--run NAME; not for   1 GPU
+#                stage2_chunk runs: those are sampled by every evaluation and by rollout)
+#   rollout      generate whole stretches chunk by chunk with a stage2_chunk model   1 GPU
+#                (--run NAME)
 #
 # Options
-#   --gpu TYPE     GPU type as Slurm names it     default: l40s for sky, baseline, targets and sample; h100
+#   --gpu TYPE     GPU type as Slurm names it     default: l40s for sky, baseline, targets, sample and rollout; h100
 #                                                 for train, head and diffusion
 #   --gpus N       number of GPUs (train, head, targets, diffusion)   default 8
 #   --cpus N       CPU cores                      default: 32 for preprocess, 16 for frames, 8 per GPU otherwise
 #   --hours H      time limit in hours            default: preprocess 4, sky 6, baseline 1, train, head and
-#                                                 diffusion 24, targets 12, frames 6, sample 4
+#                                                 diffusion 24, targets 12, frames 6, sample and rollout 4
 #   --name NAME    run name: the directory under $RV_SCRATCH/runs (targets: $RV_SCRATCH/targets, frames:
 #                  $RV_SCRATCH/video) and on the NAS; for sample, a name other than the run's puts the
 #                  videos in <run>/final_samples_<name> instead of <run>/final_samples
@@ -46,11 +50,12 @@
 #   --paste NAME   name of the targets job whose images are pasted onto the model's input (diffusion, sample;
 #                  configurations with model.paste)        default: the chase targets themselves
 #   --video NAME   name of the frames job whose photos are used (diffusion, sample)   default video_v1
-#   --run NAME     run name of the diffusion training to sample from (sample)
+#   --run NAME     run name of the diffusion training to sample from (sample, rollout)
 #   --after JOBID  start only after that job has finished successfully
 #   --dry-run      print the sbatch command, submit nothing
 #   -- ...         baseline, train, head, diffusion: configuration overrides KEY=VALUE; targets: arguments of
-#                  scripts/render_targets.py; sample: arguments of scripts/sample_video.py
+#                  scripts/render_targets.py; sample: arguments of scripts/sample_video.py; rollout:
+#                  arguments of scripts/rollout.py
 #
 # Logs: ~/Reality_View/logs/<job>_<name>_<job id>.log
 # A training run that reaches its time limit stops with a checkpoint; submit the same command again to
@@ -63,7 +68,7 @@ usage() { sed -n '2,/^set -euo pipefail/p' "$0" | grep '^#' | sed 's/^# \{0,1\}/
 
 JOB="${1:-}"
 case "$JOB" in
-  preprocess|sky|baseline|train|head|targets|frames|diffusion|sample) shift ;;
+  preprocess|sky|baseline|train|head|targets|frames|diffusion|sample|rollout) shift ;;
   *) usage; exit 2 ;;
 esac
 
@@ -181,6 +186,14 @@ case "$JOB" in
            [ -z "$PASTE" ] || need "$RV_SCRATCH/targets/$PASTE/val" "the evaluation needs the images to paste of the tuning logs: targets --split val --name $PASTE" ;;
       esac
     fi
+    ;;
+  rollout)
+    [ -n "$RUN" ] || { echo "rollout needs --run NAME: the stage2_chunk run to generate with" >&2; exit 2; }
+    NAME="${NAME:-$RUN}"; HOURS="${HOURS:-4}"; CPUS="${CPUS:-8}"; GPU="${GPU:-l40s}"; GPUS=1
+    RESOURCES=(--gpus-per-node="$GPU:1" -c "$CPUS" --mem=64G)
+    [ -n "$AFTER" ] || need "$RUNS/$RUN/last.pt" "train the model first, or name its run with --run"
+    need "$RUNS/$HEAD/last.pt" "the Gaussian head the model was trained with; name its run with --head"
+    need "$RV_SCRATCH/targets/$CHASE/train" "the chase targets; name their targets job with --chase"
     ;;
   sample)
     [ -n "$RUN" ] || { echo "sample needs --run NAME: the diffusion run to sample from" >&2; exit 2; }
