@@ -17,7 +17,8 @@ Every evaluation makes one table (``<run_dir>/samples/step_<n>/check_table.md``,
     other_image  the features (image content) of another place, the geometry (depth, poses) of this clip
     other_pose   the features of this clip, the geometry of another place
     shuffled     the features of this clip handed to the wrong patches
-    no_hist      no previous chunk: generated as a first chunk (at the same noise levels)
+    no_hist      no previous chunk: generated as a first chunk (at the same noise levels; its input then
+                 still holds part of the clean answer, so this row says little here: see its PSNR below)
     other_hist   the previous chunk of another place
     no_paste, other_paste   with a pasted input only
     copy_prev    not the model: the previous chunk taken as the answer (no noise level)
@@ -466,7 +467,9 @@ class Stage2ChunkTask(Stage2DiffusionTask):
         rows = [r for r in order if r in rows] + [r for r in rows if r not in order]
         lines = [f"## {title}" if title else "", "",
                  f"Clips: {int(numbers.get('chk_clips' + suffix, 0))}. Error of the clean latents the prediction "
-                 "implies (mean square, lower is better); tau 1.00 is the start of the denoising path.", "",
+                 "implies (mean square, lower is better); tau 1.00 is the start of the denoising path. The row "
+                 "no_hist is not comparable with the others here: a first chunk at the same noise level still "
+                 "has part of the clean answer in its input. Compare it in the PSNR table.", "",
                  "| input | " + " | ".join(f"trusted, tau {t:.2f}" for t in CHECK_TAUS)
                  + " | moving objects, tau 1.00 | new against previous chunk, tau 1.00 |",
                  "|---|" + "---|" * (len(CHECK_TAUS) + 2)]
